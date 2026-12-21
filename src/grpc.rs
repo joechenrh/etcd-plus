@@ -6,7 +6,7 @@ use http::{HeaderMap, Response};
 use prost::Message;
 use std::sync::Arc;
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::net::TcpListener;
 fn decode<T: Message + Default>(data: Bytes) -> Result<T, Error> {
     T::decode(data).map_err(|_| invalid("invalid protobuf"))
 }
@@ -222,7 +222,7 @@ impl Watches<'_> {
                 r.watch_id = c.watch_id;
                 r.canceled = true
             }
-            let _ = self.tx.send(r);
+            self.tx.send(r);
         }
     }
 }
@@ -235,18 +235,27 @@ async fn run(
 ) -> Result<(), Error> {
     let mut buf = BytesMut::new();
     if path == "/etcdserverpb.Watch/Watch" {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = Sink::channel();
+        let overflow = tx.overflow.clone();
         metrics::WATCHES.fetch_add(1, Relaxed);
         let mut watches = Watches { e, tx, id: 0 };
-        loop {
-            tokio::select! {
-                msg = next(&mut input, &mut buf) => {
-                    let Some(b) = msg? else { return Ok(()) };
-                    watches.handle(decode(b)?)
-                },
-                Some(r) = rx.recv() => write(out, &r.encode_to_vec()).await?
+        let stream = async {
+            loop {
+                tokio::select! {
+                    msg = next(&mut input, &mut buf) => {
+                        let Some(b) = msg? else { return Ok(()) };
+                        watches.handle(decode(b)?)
+                    },
+                    Some(r) = rx.recv() => write(out, &r.encode()).await?
+                }
             }
-        }
+        };
+        // Overflow must interrupt a write blocked on HTTP/2 flow control.
+        return tokio::select! {
+            biased;
+            _ = overflow.notified() => Err((8, "watch queue full".into())),
+            result = stream => result,
+        };
     }
     while let Some(b) = next(&mut input, &mut buf).await? {
         let start = Instant::now();

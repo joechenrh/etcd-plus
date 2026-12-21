@@ -1282,7 +1282,8 @@ impl Group {
             }
             let c = Command::decode(ent.data.as_slice()).unwrap();
             let mut state = self.state.write().unwrap();
-            let r = state.apply(&c);
+            let mut dispatches = vec![];
+            let r = state.apply(&c, &mut dispatches);
             if !c.grants.is_empty() || !c.revoke.is_empty() {
                 let mut g = e.grants.lock().unwrap();
                 let mut bound = e.bound.write().unwrap();
@@ -1299,6 +1300,9 @@ impl Group {
                 }
             }
             drop(state);
+            for dispatch in dispatches {
+                dispatch.send();
+            }
             if let Some((_, _, tx)) = self.pending.remove(&ent.context) {
                 let _ = tx.send(r);
             }

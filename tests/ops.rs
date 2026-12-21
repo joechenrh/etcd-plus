@@ -471,3 +471,55 @@ async fn mtls_rotation_and_metrics() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn slow_watch_closes_even_when_flow_control_blocks_writes() {
+    let mut c = Cluster::new(false);
+    c.launch();
+    let addr = &c.addrs[0];
+    let put = PutRequest {
+        key: key(1),
+        ..Default::default()
+    };
+    let _: PutResponse = call(addr, "KV/Put", put.clone()).await;
+    let (mut client, conn) = h2::client::Builder::new()
+        .initial_window_size(1)
+        .handshake::<_, bytes::Bytes>(TcpStream::connect(addr).await.unwrap())
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let request = http::Request::post("http://localhost/etcdserverpb.Watch/Watch")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    let watch = WatchRequest {
+        create_request: Some(WatchCreateRequest {
+            key: key(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    send.send_data(frame(&watch.encode_to_vec()), false)
+        .unwrap();
+    let mut body = response.await.unwrap().into_body();
+    // Withhold window updates after the first byte of the creation response.
+    assert_eq!(
+        timeout(Duration::from_secs(5), body.data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    for _ in 0..=1024 {
+        let _: PutResponse = call(addr, "KV/Put", put.clone()).await;
+    }
+    let trailers = timeout(Duration::from_secs(5), body.trailers())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(trailers["grpc-status"], "8");
+    assert_eq!(trailers["grpc-message"], "watch queue full");
+}

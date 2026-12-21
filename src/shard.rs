@@ -2,10 +2,13 @@ use crate::pb::*;
 use prost::Message;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::atomic::{AtomicI64, Ordering},
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc, Notify};
 pub const ROOT: &[u8] = b"/keyspaces/tidb/";
 pub fn split(k: &[u8]) -> Option<(&str, &[u8])> {
     let rest = k.strip_prefix(ROOT)?;
@@ -148,7 +151,7 @@ struct History {
 
 struct Version {
     order: usize,
-    event: Event,
+    event: Arc<Event>,
 }
 
 impl std::ops::Deref for Version {
@@ -193,7 +196,76 @@ fn matches(k: &[u8], start: &[u8], end: &[u8]) -> bool {
     }
 }
 
-pub type Sink = UnboundedSender<WatchResponse>;
+#[derive(Clone)]
+pub struct Sink {
+    tx: mpsc::Sender<Delivery>,
+    pub overflow: Arc<Notify>,
+}
+
+pub struct Delivery {
+    response: WatchResponse,
+    events: Vec<Arc<Event>>,
+    prev_kv: bool,
+}
+
+impl Delivery {
+    pub fn encode(mut self) -> Vec<u8> {
+        self.response.events = self
+            .events
+            .into_iter()
+            .map(|e| Event {
+                kind: e.kind,
+                kv: e.kv.clone(),
+                prev_kv: if self.prev_kv {
+                    e.prev_kv.clone()
+                } else {
+                    None
+                },
+            })
+            .collect();
+        self.response.encode_to_vec()
+    }
+}
+
+impl Sink {
+    pub fn channel() -> (Self, mpsc::Receiver<Delivery>) {
+        let (tx, rx) = mpsc::channel(1024);
+        (
+            Self {
+                tx,
+                overflow: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    pub fn send(&self, response: WatchResponse) {
+        self.deliver(Delivery {
+            response,
+            events: vec![],
+            prev_kv: false,
+        });
+    }
+
+    fn deliver(&self, d: Delivery) -> bool {
+        match self.tx.try_send(d) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflow.notify_one();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+pub struct Dispatch(Sink, Delivery);
+impl Dispatch {
+    pub fn send(self) {
+        self.0.deliver(self.1);
+    }
+}
+
 struct Watch {
     req: WatchCreateRequest,
     tx: Sink,
@@ -222,9 +294,9 @@ fn index(req: &WatchCreateRequest) -> Vec<u8> {
 }
 
 impl Watch {
-    fn send(&self, r: i64, events: &[Event]) {
+    fn dispatch(&self, r: i64, events: &[Arc<Event>]) -> Option<Dispatch> {
         if r < self.req.start_revision {
-            return;
+            return None;
         }
         let events: Vec<_> = events
             .iter()
@@ -236,22 +308,22 @@ impl Watch {
                         &self.req.range_end,
                     )
             })
-            .map(|e| {
-                let mut e = e.clone();
-                if !self.req.prev_kv {
-                    e.prev_kv = None
-                }
-                e
-            })
+            .cloned()
             .collect();
-        if !events.is_empty() {
-            let _ = self.tx.send(WatchResponse {
-                watch_id: self.req.watch_id,
-                header: header(r),
-                events,
-                ..Default::default()
-            });
-        }
+        (!events.is_empty()).then(|| {
+            Dispatch(
+                self.tx.clone(),
+                Delivery {
+                    response: WatchResponse {
+                        watch_id: self.req.watch_id,
+                        header: header(r),
+                        ..Default::default()
+                    },
+                    events,
+                    prev_kv: self.req.prev_kv,
+                },
+            )
+        })
     }
 }
 
@@ -267,7 +339,7 @@ pub struct Shard {
     other: BTreeMap<Vec<u8>, History>,
     pub leases: HashMap<i64, Lease>,
     hub: WatchHub,
-    changes: Vec<Event>,
+    changes: Vec<Arc<Event>>,
 }
 
 impl Shard {
@@ -437,11 +509,11 @@ impl Shard {
 
     fn change(&mut self, kv: KeyValue, prev_kv: Option<KeyValue>, kind: i32) {
         let key = kv.key.clone();
-        let e = Event {
+        let e = Arc::new(Event {
             kind,
             kv: Some(kv),
             prev_kv,
-        };
+        });
         let order = self.changes.len();
         self.history(&key).versions.push(Version {
             order,
@@ -584,7 +656,7 @@ impl Shard {
         })
     }
 
-    pub fn apply(&mut self, c: &Command) -> Reply {
+    pub fn apply(&mut self, c: &Command, dispatches: &mut Vec<Dispatch>) -> Reply {
         if c.compact != 0 {
             if c.compact <= self.floor {
                 return Err(compacted());
@@ -627,7 +699,7 @@ impl Shard {
                 }
                 Err(e) => {
                     while let Some(x) = self.changes.pop() {
-                        self.history(&x.kv.unwrap().key).versions.pop();
+                        self.history(&x.kv.as_ref().unwrap().key).versions.pop();
                     }
                     for id in added {
                         self.leases.remove(&id);
@@ -690,7 +762,7 @@ impl Shard {
             }
             for p in touched {
                 for w in &self.hub.prefixes[&p] {
-                    w.send(self.rev, &self.changes)
+                    dispatches.extend(w.dispatch(self.rev, &self.changes))
                 }
             }
             self.changes.clear()
@@ -698,7 +770,7 @@ impl Shard {
         Ok(result)
     }
 
-    fn events(&self, start: i64) -> Vec<Event> {
+    fn events(&self, start: i64) -> Vec<Arc<Event>> {
         let mut v: Vec<_> = self
             .all()
             .flat_map(|h| &h.versions)
@@ -716,14 +788,14 @@ impl Shard {
             ..Default::default()
         };
         if first {
-            let _ = tx.send(res.clone());
+            tx.send(res.clone());
         }
         let floor = self.floor(&req.key);
         if req.start_revision != 0 && (cross || req.start_revision <= floor) {
             res.created = false;
             res.canceled = true;
             res.compact_revision = floor.max(1);
-            let _ = tx.send(res);
+            tx.send(res);
             return;
         }
         let p = index(&req);
@@ -733,7 +805,13 @@ impl Shard {
             for batch in events.chunk_by(|a, b| {
                 a.kv.as_ref().unwrap().mod_revision == b.kv.as_ref().unwrap().mod_revision
             }) {
-                w.send(batch[0].kv.as_ref().unwrap().mod_revision, batch)
+                if let Some(Dispatch(tx, d)) =
+                    w.dispatch(batch[0].kv.as_ref().unwrap().mod_revision, batch)
+                {
+                    if !tx.deliver(d) {
+                        return;
+                    }
+                }
             }
         }
         self.hub.lengths.insert(p.len());
@@ -742,7 +820,7 @@ impl Shard {
 
     pub fn cancel(&mut self, tx: &Sink, id: i64) {
         self.hub.prefixes.retain(|_, v| {
-            v.retain(|w| !w.tx.same_channel(tx) || (id >= 0 && w.req.watch_id != id));
+            v.retain(|w| !w.tx.tx.same_channel(&tx.tx) || (id >= 0 && w.req.watch_id != id));
             !v.is_empty()
         });
         self.hub.lengths = self.hub.prefixes.keys().map(Vec::len).collect()
@@ -790,7 +868,10 @@ impl Shard {
                     b.revisions.push_back(x.mod_revision)
                 }
             }
-            s.history(k).versions.push(Version { order, event: e })
+            s.history(k).versions.push(Version {
+                order,
+                event: Arc::new(e),
+            })
         }
         for l in img.leases {
             s.leases.insert(l.id, Lease::new(l.ttl));
@@ -808,7 +889,7 @@ impl Shard {
 }
 
 pub struct Captured {
-    events: Vec<(usize, Event)>,
+    events: Vec<(usize, Arc<Event>)>,
     image: Image,
 }
 
@@ -816,7 +897,7 @@ impl Captured {
     pub fn image(mut self) -> Image {
         self.events
             .sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
-        self.image.events = self.events.into_iter().map(|(_, e)| e).collect();
+        self.image.events = self.events.into_iter().map(|(_, e)| (*e).clone()).collect();
         self.image
     }
 }
@@ -842,12 +923,95 @@ fn rollback_and_snapshot() {
         }),
         ..Default::default()
     };
-    assert!(s.apply(&c).is_err());
+    assert!(s.apply(&c, &mut vec![]).is_err());
     assert_eq!(s.rev, 1);
     assert!(s.events(0).is_empty());
     c.op = Some(put(0));
-    s.apply(&c).unwrap();
+    s.apply(&c, &mut vec![]).unwrap();
     let img = s.capture().image();
     s.restore(Image::decode(img.encode_to_vec().as_slice()).unwrap());
     assert_eq!(s.capture().image(), img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(key: &[u8], lease: i64) -> Command {
+        Command {
+            op: Some(RequestOp {
+                request_put: Some(PutRequest {
+                    key: key.into(),
+                    lease,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watches_share_committed_events_until_encoding() {
+        let mut s = Shard::new(1);
+        let c = put(b"x", 0);
+        s.apply(&c, &mut vec![]).unwrap();
+        let (tx, mut rx) = Sink::channel();
+        for watch_id in [1, 2] {
+            s.watch(
+                WatchCreateRequest {
+                    key: b"x".into(),
+                    watch_id,
+                    prev_kv: watch_id == 2,
+                    ..Default::default()
+                },
+                tx.clone(),
+                true,
+                false,
+            );
+            assert!(rx.try_recv().unwrap().response.created);
+        }
+        let mut dispatches = vec![];
+        s.apply(&c, &mut dispatches).unwrap();
+        assert!(rx.is_empty());
+        for d in dispatches {
+            d.send()
+        }
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&first.events[0], &second.events[0]));
+        for d in [first, second] {
+            let response = WatchResponse::decode(d.encode().as_slice()).unwrap();
+            assert_eq!(response.events[0].prev_kv.is_some(), response.watch_id == 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_watch_signals_overflow_at_capacity() {
+        let mut s = Shard::new(1);
+        let (tx, mut rx) = Sink::channel();
+        s.watch(
+            WatchCreateRequest {
+                key: b"x".into(),
+                ..Default::default()
+            },
+            tx.clone(),
+            true,
+            false,
+        );
+        assert!(rx.recv().await.unwrap().response.created);
+        let c = put(b"x", 0);
+        for _ in 0..=1024 {
+            let mut dispatches = vec![];
+            s.apply(&c, &mut dispatches).unwrap();
+            assert_eq!(dispatches.len(), 1);
+            dispatches.pop().unwrap().send();
+        }
+        assert_eq!(rx.len(), 1024);
+        tokio::select! {
+            biased;
+            _ = tx.overflow.notified() => {},
+            _ = std::future::ready(()) => panic!("slow stream was not canceled"),
+        }
+    }
 }
