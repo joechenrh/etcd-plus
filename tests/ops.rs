@@ -285,6 +285,20 @@ async fn dynamic_member_replacement_under_load() {
     }
     c.stop(4);
     c.start(4, false);
+    // Serializable reads must recover the installed data locally, without forwarding.
+    for i in 0..4 {
+        let local: RangeResponse = call(
+            &c.addrs[3],
+            "KV/Range",
+            RangeRequest {
+                key: key(i),
+                serializable: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(local.kvs[0].key, key(i));
+    }
     for i in 0..4 {
         cas(&addr, i).await;
     }

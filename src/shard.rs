@@ -354,7 +354,7 @@ pub struct Shard {
     pub rev: i64,
     floor: i64,
     retain: usize,
-    buckets: HashMap<String, KsBucket>,
+    buckets: HashMap<Arc<str>, KsBucket>,
     other: BTreeMap<Vec<u8>, History>,
     pub leases: HashMap<i64, Lease>,
     hub: WatchHub,
@@ -931,12 +931,13 @@ impl Shard {
                     .iter()
                     .map(|(&id, l)| LeaseGrantRequest { id, ttl: l.ttl })
                     .collect(),
-                floors: self
-                    .buckets
-                    .iter()
-                    .map(|(k, b)| (k.clone(), b.floor))
-                    .collect(),
+                floors: HashMap::new(),
             },
+            floors: self
+                .buckets
+                .iter()
+                .map(|(k, b)| (k.clone(), b.floor))
+                .collect(),
         }
     }
 
@@ -945,7 +946,7 @@ impl Shard {
         s.rev = img.rev;
         s.floor = img.floor;
         for (k, r) in img.floors {
-            s.buckets.entry(k).or_default().floor = r
+            s.buckets.entry(k.into()).or_default().floor = r
         }
         for (order, e) in img.events.into_iter().enumerate() {
             let x = e.kv.as_ref().unwrap();
@@ -994,6 +995,7 @@ impl Shard {
 }
 
 pub struct Captured {
+    floors: Vec<(Arc<str>, i64)>,
     events: Vec<(usize, Arc<Event>)>,
     image: Image,
 }
@@ -1002,6 +1004,11 @@ impl Captured {
     pub fn image(mut self) -> Image {
         self.events
             .sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
+        self.image.floors = self
+            .floors
+            .into_iter()
+            .map(|(k, r)| (k.to_string(), r))
+            .collect();
         self.image.events = self.events.into_iter().map(|(_, e)| (*e).clone()).collect();
         self.image
     }
@@ -1033,7 +1040,13 @@ fn rollback_and_snapshot() {
     assert!(s.events(0).is_empty());
     c.op = Some(put(0));
     s.apply(&c, true, &mut vec![]).unwrap();
-    let img = s.capture().image();
+    let captured = s.capture();
+    assert!(Arc::ptr_eq(&captured.events[0].1, &s.events(0)[0]));
+    assert!(Arc::ptr_eq(
+        &captured.floors[0].0,
+        s.buckets.keys().next().unwrap()
+    ));
+    let img = captured.image();
     s.restore(Image::decode(img.encode_to_vec().as_slice()).unwrap());
     assert_eq!(s.capture().image(), img)
 }

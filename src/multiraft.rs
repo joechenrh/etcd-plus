@@ -110,21 +110,40 @@ async fn persist(tx: &Tx<Write>, records: Vec<(u32, Record)>) {
     rx.await.unwrap()
 }
 
+type EncodedSnapshot = (u64, Arc<Vec<u8>>);
+
+fn encode_snapshot(capture: Captured, membership: Membership) -> Vec<u8> {
+    let mut image = capture.image();
+    image.membership = Some(membership);
+    image.encode_to_vec()
+}
+
+fn snapshot_data(
+    cache: &Option<EncodedSnapshot>,
+    index: u64,
+    state: &RwLock<Shard>,
+    membership: &Membership,
+) -> impl FnOnce() -> Arc<Vec<u8>> {
+    let data = match cache {
+        Some((cached, bytes)) if *cached == index => Ok(bytes.clone()),
+        _ => Err((state.read().unwrap().capture(), membership.clone())),
+    };
+    move || data.unwrap_or_else(|(capture, members)| Arc::new(encode_snapshot(capture, members)))
+}
+
 fn save_snapshot(
     e: &Engine,
     id: u32,
     mut record: Record,
     captured: Option<(Captured, Membership)>,
-) -> oneshot::Receiver<u64> {
+) -> oneshot::Receiver<EncodedSnapshot> {
     let dir = e.cfg.dir.join("snap");
     let disk = e.disk.clone();
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         let snap = record.snap.as_mut().unwrap();
         if let Some((capture, membership)) = captured {
-            let mut image = capture.image();
-            image.membership = Some(membership);
-            snap.data = image.encode_to_vec()
+            snap.data = encode_snapshot(capture, membership)
         }
         let index = snap.get_metadata().index;
         let path = dir.join(format!("{id}.snap"));
@@ -138,7 +157,7 @@ fn save_snapshot(
         metrics::SNAPSHOTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
         result.unwrap();
         let _ = disk.send(Write::Checkpoint(id, record.seq));
-        let _ = tx.send(index);
+        let _ = tx.send((index, Arc::new(record.snap.unwrap().data)));
     });
     rx
 }
@@ -147,6 +166,7 @@ type Renewals = Vec<(Command, Response)>;
 type Response = oneshot::Sender<Reply>;
 enum Input {
     Raft(Box<Message>),
+    Encoded(EncodedSnapshot),
     SnapshotSent(u64, raft::SnapshotStatus),
     Call(Box<Command>, Response),
 }
@@ -165,7 +185,8 @@ struct Group {
     pending: HashMap<Vec<u8>, (Instant, Command, Response)>,
     reads: Vec<(u64, Vec<u8>)>,
     ack: HashMap<u64, Instant>,
-    snapshotting: Option<oneshot::Receiver<u64>>,
+    snapshotting: Option<oneshot::Receiver<EncodedSnapshot>>,
+    cached: Option<EncodedSnapshot>,
     term: u64,
     membership: Membership,
 }
@@ -541,6 +562,7 @@ impl Engine {
                 reads: vec![],
                 ack: HashMap::new(),
                 snapshotting: None,
+                cached: None,
                 term: 0,
                 membership: memberships[i].clone(),
             });
@@ -1314,31 +1336,35 @@ impl Group {
                 }
                 continue;
             };
-            if m.get_msg_type() == MessageType::MsgSnapshot {
-                let mut snap = self.snapshot();
-                let capture = self.state.read().unwrap().capture();
-                let mut image = capture.image();
-                image.membership = Some(self.membership.clone());
-                snap.data = image.encode_to_vec();
-                m.snapshot = Some(snap)
-            }
             let i = self.id as usize;
-            let mut outgoing = packet(0, 0, i, &m.encode_to_vec());
-            if m.get_msg_type() == MessageType::MsgSnapshot {
-                let (tx, rx) = oneshot::channel();
-                outgoing.sent = Some(tx);
-                let worker = e.workers[i % e.workers.len()].clone();
-                let to = m.to;
-                tokio::spawn(async move {
-                    let status = if rx.await.is_ok() {
-                        raft::SnapshotStatus::Finish
-                    } else {
-                        raft::SnapshotStatus::Failure
-                    };
-                    let _ = worker.send((i, Input::SnapshotSent(to, status)));
-                });
+            if m.get_msg_type() != MessageType::MsgSnapshot {
+                permit.send(packet(0, 0, i, &m.encode_to_vec()));
+                continue;
             }
-            permit.send(outgoing);
+            let mut snap = self.snapshot();
+            let index = self.applied;
+            let encode = snapshot_data(&self.cached, index, &self.state, &self.membership);
+            let worker = e.workers[i % e.workers.len()].clone();
+            let to = m.to;
+            let (tx, rx) = oneshot::channel();
+            let sender = worker.clone();
+            tokio::task::spawn_blocking(move || {
+                let bytes = encode();
+                snap.data = (*bytes).clone();
+                let _ = sender.send((i, Input::Encoded((index, bytes))));
+                m.snapshot = Some(snap);
+                let mut outgoing = packet(0, 0, i, &m.encode_to_vec());
+                outgoing.sent = Some(tx);
+                permit.send(outgoing);
+            });
+            tokio::spawn(async move {
+                let status = if rx.await.is_ok() {
+                    raft::SnapshotStatus::Finish
+                } else {
+                    raft::SnapshotStatus::Failure
+                };
+                let _ = worker.send((i, Input::SnapshotSent(to, status)));
+            });
         }
     }
 
@@ -1396,7 +1422,8 @@ impl Group {
     fn checkpoint(&mut self, e: &Engine) {
         if let Some(rx) = &mut self.snapshotting {
             match rx.try_recv() {
-                Ok(index) => {
+                Ok((index, data)) => {
+                    self.cached = Some((index, data));
                     self.node.store().wl().compact(index).unwrap();
                     self.last_snap = index;
                     self.snapshotting = None
@@ -1448,7 +1475,9 @@ impl Group {
             snap: Some(s.clone()),
             ..Default::default()
         };
-        self.applied = save_snapshot(e, self.id, record, None).await.unwrap();
+        let (index, data) = save_snapshot(e, self.id, record, None).await.unwrap();
+        self.applied = index;
+        self.cached = Some((index, data));
         self.last_snap = self.applied;
         let mut image = Image::decode(s.data.as_slice()).unwrap();
         self.membership = image.membership.take().unwrap();
@@ -1588,6 +1617,11 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             let slot = i / e.workers.len();
             let g = &mut groups[slot];
             match msg {
+                Input::Encoded(data) => {
+                    if data.0 == g.applied {
+                        g.cached = Some(data)
+                    }
+                }
                 Input::SnapshotSent(to, status) => g.node.report_snapshot(to, status),
                 Input::Raft(m) => {
                     g.step(&e, *m);
@@ -1761,6 +1795,24 @@ mod tests {
         assert!(!s.has_valid_lease());
         s.lease_until = None;
         assert!(!s.has_valid_lease());
+    }
+
+    #[test]
+    fn snapshot_cache_matches_applied_index() {
+        let state = RwLock::new(Shard::new(2));
+        let members = Membership::default();
+        let bytes = snapshot_data(&None, 4, &state, &members)();
+        let cache = Some((4, bytes.clone()));
+        assert!(Arc::ptr_eq(
+            &bytes,
+            &snapshot_data(&cache, 4, &state, &members)()
+        ));
+        let fresh = snapshot_data(&cache, 5, &state, &members)();
+        assert!(!Arc::ptr_eq(&bytes, &fresh));
+        assert_eq!(
+            Image::decode(fresh.as_slice()).unwrap().membership,
+            Some(members)
+        );
     }
 
     #[test]
