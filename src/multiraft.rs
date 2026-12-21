@@ -176,7 +176,8 @@ struct Packet {
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
 struct PeerHandle {
     connected: watch::Receiver<bool>,
-    packets: mpsc::Sender<Packet>,
+    raft_tx: mpsc::Sender<Packet>,
+    rpc_tx: mpsc::Sender<Packet>,
     inbound: mpsc::Sender<Socket>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -250,20 +251,23 @@ impl Engine {
         peers.retain(|id, _| addresses.contains_key(id));
         for (id, addr) in addresses {
             peers.entry(id).or_insert_with(|| {
-                let (packets, rx) = mpsc::channel(512);
+                let (raft_tx, raft_rx) = mpsc::channel(2048);
+                let (rpc_tx, rpc_rx) = mpsc::channel(1024);
                 let (inbound, accepted) = mpsc::channel(1);
                 let (status, connected) = watch::channel(false);
                 let task = tokio::spawn(connection(
                     self.clone(),
                     id,
                     addr.clone(),
-                    rx,
+                    raft_rx,
+                    rpc_rx,
                     accepted,
                     status,
                 ));
                 PeerHandle {
                     connected,
-                    packets,
+                    raft_tx,
+                    rpc_tx,
                     inbound,
                     task,
                 }
@@ -629,7 +633,7 @@ impl Engine {
         let (peer, mut connected) = {
             let peers = self.peers.read().unwrap();
             let handle = peers.get(&to).ok_or_else(unavailable)?;
-            (handle.packets.clone(), handle.connected.clone())
+            (handle.rpc_tx.clone(), handle.connected.clone())
         };
         if !*connected.borrow_and_update() {
             return Err(unavailable());
@@ -849,7 +853,8 @@ async fn connection(
     e: Arc<Engine>,
     id: u64,
     addr: String,
-    mut rx: mpsc::Receiver<Packet>,
+    mut raft_rx: mpsc::Receiver<Packet>,
+    mut rpc_rx: mpsc::Receiver<Packet>,
     mut accepted: mpsc::Receiver<Socket>,
     status: watch::Sender<bool>,
 ) {
@@ -869,7 +874,8 @@ async fn connection(
                 }
                 _ => {
                     sleep(Duration::from_millis(100)).await;
-                    while rx.try_recv().is_ok() {}
+                    while raft_rx.try_recv().is_ok() {}
+                    while rpc_rx.try_recv().is_ok() {}
                     continue;
                 }
             }
@@ -878,25 +884,31 @@ async fn connection(
         status.send_replace(true);
         tokio::select! {
             _ = reader(e.clone(), id, r) => {},
-            _ = writer(w, &mut rx) => {}
+            _ = writer(w, &mut raft_rx, &mut rpc_rx) => {}
         }
         status.send_replace(false);
-        while rx.try_recv().is_ok() {}
+        while raft_rx.try_recv().is_ok() {}
+        while rpc_rx.try_recv().is_ok() {}
     }
 }
 
 async fn writer(
-    mut s: tokio::io::WriteHalf<Socket>,
-    rx: &mut mpsc::Receiver<Packet>,
+    mut s: impl tokio::io::AsyncWrite + Unpin,
+    raft_rx: &mut mpsc::Receiver<Packet>,
+    rpc_rx: &mut mpsc::Receiver<Packet>,
 ) -> io::Result<()> {
     let mut buf = Vec::new();
-    while let Some(p) = rx.recv().await {
+    while let Some(p) = tokio::select! {
+        biased;
+        p = raft_rx.recv() => p,
+        p = rpc_rx.recv() => p,
+    } {
         buf.clear();
         let mut sent = Vec::new();
         sent.extend(p.sent);
         buf.extend(p.data);
         while buf.len() < 1 << 20 {
-            if let Ok(p) = rx.try_recv() {
+            if let Ok(p) = raft_rx.try_recv().or_else(|_| rpc_rx.try_recv()) {
                 sent.extend(p.sent);
                 buf.extend(p.data)
             } else {
@@ -942,13 +954,7 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
             }
             continue;
         }
-        let Some(tx) = e
-            .peers
-            .read()
-            .unwrap()
-            .get(&peer)
-            .map(|p| p.packets.clone())
-        else {
+        let Some(tx) = e.peers.read().unwrap().get(&peer).map(|p| p.rpc_tx.clone()) else {
             return Ok(());
         };
         let e = e.clone();
@@ -971,7 +977,7 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
                 Ok(b) => (0, b),
                 Err((code, msg)) => (code as usize, msg.into_bytes()),
             };
-            // A forwarded write may already have committed. A full Raft queue
+            // A forwarded write may already have committed. A full RPC queue
             // must not silently discard its result during a burst.
             let _ = timeout(FORWARD_TIMEOUT, tx.send(packet(id, 4, code, &out))).await;
         });
@@ -1213,7 +1219,7 @@ impl Group {
         s
     }
 
-    fn transmit(&self, e: &Engine, msgs: Vec<Message>) {
+    fn transmit(&mut self, e: &Engine, msgs: Vec<Message>) {
         for mut m in msgs {
             if matches!(
                 m.get_msg_type(),
@@ -1222,6 +1228,20 @@ impl Group {
             {
                 m.context = (e.epoch.elapsed().as_nanos() as u64).to_be_bytes().to_vec()
             }
+            let permit = e
+                .peers
+                .read()
+                .unwrap()
+                .get(&m.to)
+                .and_then(|p| p.raft_tx.clone().try_reserve_owned().ok());
+            let Some(permit) = permit else {
+                self.node.report_unreachable(m.to);
+                if m.get_msg_type() == MessageType::MsgSnapshot {
+                    self.node
+                        .report_snapshot(m.to, raft::SnapshotStatus::Failure);
+                }
+                continue;
+            };
             if m.get_msg_type() == MessageType::MsgSnapshot {
                 let mut snap = self.snapshot();
                 let capture = self.state.read().unwrap().capture();
@@ -1246,9 +1266,7 @@ impl Group {
                     let _ = worker.send((i, Input::SnapshotSent(to, status)));
                 });
             }
-            if let Some(peer) = e.peers.read().unwrap().get(&m.to) {
-                let _ = peer.packets.try_send(outgoing);
-            }
+            permit.send(outgoing);
         }
     }
 
@@ -1515,6 +1533,26 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn raft_drains_before_saturated_rpc_queue() {
+        let (raft_tx, mut raft_rx) = mpsc::channel(2);
+        let (rpc_tx, mut rpc_rx) = mpsc::channel(2);
+        for (tx, bytes) in [(&rpc_tx, b"cd"), (&raft_tx, b"ab")] {
+            for &byte in bytes {
+                tx.try_send(Packet {
+                    data: vec![byte],
+                    sent: None,
+                })
+                .unwrap();
+            }
+        }
+        drop(raft_tx);
+        drop(rpc_tx);
+        let mut out = vec![];
+        writer(&mut out, &mut raft_rx, &mut rpc_rx).await.unwrap();
+        assert_eq!(out, b"abcd");
+    }
+
     #[test]
     fn queued_workers_share_a_sync() {
         let dir = std::env::temp_dir().join(format!("group-{}", std::process::id()));
@@ -1764,7 +1802,7 @@ mod tests {
         assert!(!follower.states[0].read().unwrap().has_valid_lease());
         if !restart {
             let peer_id = engines[leader].cfg.id;
-            let queue = follower.peers.read().unwrap()[&peer_id].packets.clone();
+            let queue = follower.peers.read().unwrap()[&peer_id].rpc_tx.clone();
             let permits = timeout(FORWARD_TIMEOUT, queue.reserve_many(queue.max_capacity()))
                 .await
                 .unwrap()
@@ -1797,7 +1835,7 @@ mod tests {
         if restart {
             // Hold every queue slot so the request cannot finish before the
             // disconnect. Node 1 dials node 3, so removing it prevents redial.
-            let queue = engines[2].peers.read().unwrap()[&1].packets.clone();
+            let queue = engines[2].peers.read().unwrap()[&1].rpc_tx.clone();
             let permits = timeout(FORWARD_TIMEOUT, queue.reserve_many(queue.max_capacity()))
                 .await
                 .unwrap()
