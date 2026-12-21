@@ -4,24 +4,26 @@ All three members ran on one Linux host over loopback. The tests cover TiDB's me
 
 ## Density comparison
 
-The [2026-12-21 run](eval-rust.json) of `scripts/eval_rust.sh` used two CPUs per member and CPUs 6–15 for the probe. Each 15-second case ran against a fresh three-member cluster. The `perks` cases used one client per keyspace and 500 CAS/s. The `multiks` cases shared 32 clients and prefix watches, targeting 1,500 CAS/s at 4,000 keyspaces and 2,000 CAS/s at 8,000 and 10,000. The probe reported zero errors and one watch event per successful CAS in all ten runs.
+The [2026-12-21 run](eval-rust.json) of `scripts/eval_rust.sh` used two CPUs per member and CPUs 6–15 for the probe. Each 15-second case ran against a fresh three-member cluster. The `perks` cases used one client per keyspace and 500 CAS/s. The `multiks` cases shared 32 clients and prefix watches, targeting 1,500 CAS/s at 4,000 keyspaces and 2,000 CAS/s at 8,000 and 10,000. The full rerun reported zero errors and one watch event per successful CAS in all ten cases. The first attempt failed at 10,000 keyspaces as described below.
 
 RSS and CPU time cover all three members. Latencies are p99 in milliseconds.
 
 | Workload | Server | Reads | CAS ops | Peak RSS (MiB) | CPU (s) | Read | CAS | Watch | Revoke burst (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| perks-2000 | etcd | 30,000 | 7,500 | 1,277.3 | 29.74 | 161.37 | 301.45 | 301.44 | 20.76 |
-| perks-2000 | etcd-plus | 30,000 | 7,500 | 228.0 | 13.91 | 36.41 | 385.05 | 384.16 | 13.19 |
-| perks-4000 | etcd | 60,000 | 7,500 | 2,426.3 | 37.97 | 78.57 | 210.96 | 210.96 | 21.57 |
-| perks-4000 | etcd-plus | 60,000 | 7,500 | 416.9 | 19.26 | 2.57 | 8.85 | 10.35 | 10.97 |
-| multiks-4000 | etcd | 60,000 | 22,500 | 281.0 | 44.99 | 47.72 | 57.24 | 67.85 | 72.41 |
-| multiks-4000 | etcd-plus | 60,000 | 22,500 | 110.1 | 38.20 | 17.19 | 31.33 | 36.08 | 31.86 |
-| multiks-8000 | etcd | 119,976 | 30,000 | 370.1 | 47.64 | 147.03 | 135.03 | 142.53 | 170.05 |
-| multiks-8000 | etcd-plus | 120,000 | 29,999 | 179.4 | 50.17 | 41.55 | 57.68 | 71.97 | 37.76 |
-| multiks-10000 | etcd | 149,946 | 30,000 | 491.2 | 44.46 | 687.90 | 641.77 | 665.14 | 251.48 |
-| multiks-10000 | etcd-plus | 150,000 | 30,000 | 231.3 | 53.84 | 132.88 | 476.44 | 502.50 | 50.68 |
+| perks-2000 | etcd | 30,000 | 7,500 | 1,282.2 | 31.25 | 9.94 | 8.66 | 8.75 | 19.94 |
+| perks-2000 | etcd-plus | 30,000 | 7,500 | 224.1 | 13.64 | 1.80 | 356.18 | 356.63 | 8.86 |
+| perks-4000 | etcd | 60,000 | 7,500 | 2,423.0 | 38.20 | 11.65 | 11.36 | 11.53 | 16.99 |
+| perks-4000 | etcd-plus | 60,000 | 7,500 | 411.0 | 18.56 | 1.56 | 316.22 | 315.38 | 16.80 |
+| multiks-4000 | etcd | 60,000 | 22,500 | 280.6 | 49.36 | 18.11 | 16.77 | 16.68 | 56.52 |
+| multiks-4000 | etcd-plus | 60,000 | 22,500 | 119.1 | 44.05 | 10.91 | 364.06 | 366.78 | 17.49 |
+| multiks-8000 | etcd | 120,000 | 30,000 | 409.7 | 52.41 | 36.57 | 34.16 | 60.88 | 154.47 |
+| multiks-8000 | etcd-plus | 120,000 | 30,000 | 174.5 | 51.46 | 27.69 | 263.44 | 264.49 | 46.27 |
+| multiks-10000 | etcd | 150,000 | 30,000 | 397.0 | 53.07 | 76.41 | 108.18 | 118.45 | 167.86 |
+| multiks-10000 | etcd-plus | 150,000 | 30,000 | 197.4 | 59.04 | 9.99 | 275.58 | 297.92 | 41.58 |
 
-At 4,000 dedicated clients, etcd-plus used 416.9 MiB of peak RSS against 2,426.3 MiB for etcd. At 2,000 dedicated clients, etcd-plus had higher CAS and watch p99 despite lower CPU time and RSS. At 8,000 and 10,000 shared-client keyspaces, etcd-plus used more CPU time than etcd. These are single runs on a shared host. The soak and fault results below come from earlier runs.
+At 4,000 dedicated clients, etcd-plus used 411.0 MiB of peak RSS against 2,423.0 MiB for etcd. It used 51% less CPU time. Across all five cases in the rerun, etcd-plus had lower read p99 and higher CAS and watch p99. Latencies varied on this shared host. At 8,000 keyspaces, etcd-plus CAS p99 rose from 33.7 ms in the first run to 263.4 ms in the second. The soak and fault results below come from earlier runs.
+
+The first P1 run failed at 10,000 shared-client keyspaces. The probe connected to etcd-plus logged HTTP/2 `GOAWAY` with `ENHANCE_YOUR_CALM` and `too_many_data_frames`. The probe recorded 268 CAS errors, 29,732 successful CAS operations and 20,842 watch events. The bundled `h2` library sends this error when its connection budget for small DATA frames is exhausted. The table and JSON show the complete second run with the same release binary and settings. Treat 10,000-keyspace reliability as unresolved.
 
 ## Sustained load
 
@@ -59,15 +61,20 @@ An earlier rolling run made no progress during one member's three-second outage.
 
 An earlier isolation run during concurrent builds recorded zero B errors but missed the latency gate at 200.7 ms p99. The isolated reruns retained the original threshold. Reserve the host for performance comparisons.
 
-## P0 compatibility
+## Replication and recovery after P1
 
-Bound lease renewals now go through Raft so every replica checks expiration against the same generation. Renewals require quorum and add WAL traffic. Older binaries do not understand replicated renewals or generation checks. Mixed-version operation is unverified.
+A leader batches bound lease renewals from one worker input batch into one Raft entry per shard. Each renewal still needs quorum and advances the lease generation on every replica. Mixed-version operation with older binaries is unverified.
+
+Checkpoint capture shares immutable events and keyspace names. Background tasks encode checkpoints and outgoing snapshots. Each shard can retain one encoded image and reuse it when the applied index matches. The cache adds memory proportional to the encoded images.
+
+Shard 0 commits the target membership before any voter changes. Its leader checks for unfinished changes every 250 ms and retries through each shard leader. Convergence requires quorum on the affected shards. The internal intent survives Raft snapshots and stays out of client KV, watches and exported backups. `reconciles_interrupted_membership_change` verified that a removal applied only on shard 0 completed on two other shards without a client retry.
 
 A watch stream that fills its 1,024-response queue closes with `ResourceExhausted`. Single-shard consumers can resume from the last processed revision plus one while history is retained. Cross-shard prefix watches are live only and require resynchronization after a disconnect.
 
 ## Operations
 
 - [x] Client and peer mTLS, certificate rotation, HTTPS stats and Prometheus metrics passed `mtls_rotation_and_metrics`. Invalid initial credentials were rejected.
-- [x] `dynamic_member_replacement_under_load` passed removal, addition and snapshot installation on a fresh joiner under load.
-- [x] Formatting, Clippy with warnings denied, 15 Rust unit tests, 4 integration tests, `go test -race ./...` and `go vet ./...` passed.
-- [x] `scripts/eval_backup_s3.sh` backed up to MinIO in 53 ms and restored into three empty directories. The manifest matched. The probe verified 300 regular keys, 100 leased keys, revisions, leases, CAS and Watch. Fresh clusters matched embedded etcd v3.5.10 on 113/113 differential checks each through members 1 and 2.
+- [x] `dynamic_member_replacement_under_load` passed removal, addition and snapshot installation on a fresh joiner under load. Local reads on the restarted joiner recovered data from all four shards.
+- [x] Formatting, Clippy with warnings denied, 19 Rust unit tests, 4 integration tests, `go test -race ./...` and `go vet ./...` passed.
+- [x] `scripts/eval_backup_s3.sh` backed up to MinIO in 53 ms and restored into three empty directories. The manifest matched. The probe verified 300 regular keys, 100 leased keys, revisions, leases, CAS and Watch.
+- [x] On fresh three-member clusters, `diffprobe` matched embedded etcd v3.5.10 on 113/113 checks through each of nodes 1 and 2 with 16 shards. Both endpoints also passed 113/113 with a single shard. Leader metrics confirmed node 1 led that shard and node 2 was a follower.

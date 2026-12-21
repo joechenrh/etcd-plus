@@ -2,7 +2,7 @@
 
 [etcd-plus](https://github.com/joechenrh/etcd-plus) is a high-density, etcd v3-compatible metadata service written in Rust. It uses Multi-Raft to spread independent keyspaces across consensus groups while sharing network workers and disk syncs.
 
-On a three-member loopback cluster with 12,000 TCP connections, etcd-plus used **83% less peak RSS** and **49% less server CPU time** than etcd v3.5.10. It matched etcd on **113/113 differential checks** through both the leader and a follower.
+On a three-member loopback cluster with 12,000 TCP connections, etcd-plus used **83% less peak RSS** and **51% less server CPU time** than etcd v3.5.10. CAS p99 was 316 ms for etcd-plus and 11 ms for etcd. It matched etcd on **113/113 differential checks** through both the leader and a follower.
 
 The service targets keyspace-local KV, transaction, lease and watch workloads. Transactions must stay within one shard. Revisions are shard-local. The differential suite covers a subset of the v3 API. Review the [production readiness notes](docs/PRODUCTION_READINESS.md) before deploying, especially the limits around authentication, tenant access control and multi-host testing.
 
@@ -37,8 +37,8 @@ Each member runs the same stack. A request can enter through any member.
 
 - **16 shards by default.** Each Raft group elects its own leader. Two-level MVCC indexes keys within each keyspace, and per-keyspace admission limits bound concurrent work.
 - **0-RTT leader lease reads.** A leader with recent quorum confirmation and an applied commit can serve reads without another peer round trip.
-- **Lazy lease binding.** The first write attaching a lease determines its shard.
-- **Operations.** Client and peer TLS/mTLS support certificate hot reload. The stats listener serves Prometheus metrics at `/metrics`. Dynamic membership uses `MemberAdd`, `MemberRemove` and `--join` for a new member. `metabackup` supports local storage, S3 and MinIO.
+- **Lazy lease binding.** The first write attaching a lease determines its shard. Leaders batch concurrent bound renewals per shard.
+- **Operations.** Client and peer TLS/mTLS support certificate hot reload. The stats listener serves Prometheus metrics at `/metrics`. Dynamic membership uses `MemberAdd`, `MemberRemove` and `--join` for a new member. The shard 0 leader resumes interrupted voter changes from replicated intent. `metabackup` supports local storage, S3 and MinIO.
 
 ## Quick start
 
@@ -99,12 +99,12 @@ The [recorded comparison](docs/eval-rust.json) used three members with two CPUs 
 
 | Metric at 12,000 connections | etcd v3.5.10 | etcd-plus |
 |---|---:|---:|
-| Aggregate peak RSS | 2,426.3 MiB | 416.9 MiB |
-| Aggregate server CPU | 37.97 s | 19.26 s |
-| Read p99 | 78.57 ms | 2.57 ms |
-| CAS p99 | 210.96 ms | 8.85 ms |
+| Aggregate peak RSS | 2,423.0 MiB | 411.0 MiB |
+| Aggregate server CPU | 38.20 s | 18.56 s |
+| Read p99 | 11.65 ms | 1.56 ms |
+| CAS p99 | 11.36 ms | 316.22 ms |
 
-At 6,000 connections, etcd-plus used 13.91 CPU seconds against etcd’s 29.74, but its CAS p99 reached 385.1 ms against 301.4 ms. See the [full comparison](docs/PRODUCTION_READINESS.md#density-comparison) for all five workloads.
+At 6,000 connections, etcd-plus used 13.64 CPU seconds against etcd’s 31.25. CAS p99 reached 356.2 ms against 8.7 ms. A separate 10,000-keyspace run saw HTTP/2 disconnects and missed watch events. See the [full comparison](docs/PRODUCTION_READINESS.md#density-comparison) for all five workloads.
 
 ### Reproduce
 
