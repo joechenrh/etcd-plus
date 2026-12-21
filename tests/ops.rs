@@ -1,0 +1,473 @@
+#[allow(dead_code)]
+#[path = "../src/pb.rs"]
+mod pb;
+use pb::*;
+use prost::Message;
+use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
+use std::{
+    fs,
+    net::TcpListener,
+    process::{Child, Command},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+use tokio_rustls::TlsConnector;
+
+struct Node(Child);
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+struct Cluster {
+    nodes: [Option<Node>; 4],
+    dir: TempDir,
+    addrs: Vec<String>,
+    tls: bool,
+}
+impl Cluster {
+    fn new(tls: bool) -> Self {
+        let ports: Vec<_> = (0..12)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        Self {
+            nodes: Default::default(),
+            dir: tempfile::tempdir().unwrap(),
+            addrs: ports
+                .iter()
+                .map(|p| p.local_addr().unwrap().to_string())
+                .collect(),
+            tls,
+        }
+    }
+    fn start(&mut self, id: usize, join: bool) {
+        let ids = if id == 4 { [1, 2, 4] } else { [1, 2, 3] };
+        let peers = |offset: usize| {
+            ids.iter()
+                .map(|i| format!("{i}={}", self.addrs[offset + i - 1]))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_etcd-plus"));
+        cmd.current_dir(self.dir.path()).args([
+            "--shards",
+            "4",
+            "--id",
+            &id.to_string(),
+            "--data-dir",
+            &format!("node{id}"),
+            "--listen-client",
+            &self.addrs[id - 1],
+            "--listen-peer",
+            &self.addrs[id + 3],
+            "--stats-addr",
+            &self.addrs[id + 7],
+            "--peers",
+            &peers(4),
+            "--client-peers",
+            &peers(0),
+        ]);
+        if join {
+            cmd.arg("--join");
+        }
+        if self.tls {
+            for prefix in ["client", "peer", "stats"] {
+                cmd.args([
+                    &format!("--{prefix}-tls-cert"),
+                    "cert",
+                    &format!("--{prefix}-tls-key"),
+                    "key",
+                ]);
+                if prefix != "stats" {
+                    cmd.args([&format!("--{prefix}-tls-ca"), "ca"]);
+                }
+            }
+        }
+        self.nodes[id - 1] = Some(Node(cmd.spawn().unwrap()));
+    }
+    fn stop(&mut self, id: usize) {
+        self.nodes[id - 1] = None
+    }
+    fn launch(&mut self) {
+        for i in 1..=3 {
+            self.start(i, false)
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+async fn rpc<T: Message + Default>(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    method: &str,
+    q: &impl Message,
+) -> Result<T> {
+    let (mut client, conn) = h2::client::handshake(stream).await?;
+    tokio::spawn(conn);
+    let req = http::Request::post(format!("https://localhost/etcdserverpb.{method}"))
+        .header("content-type", "application/grpc")
+        .body(())?;
+    let (res, mut send) = client.send_request(req, false)?;
+    send.send_data(frame(&q.encode_to_vec()), true)?;
+    let mut body = res.await?.into_body();
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(chunk) = body.data().await {
+        bytes.extend_from_slice(&chunk?)
+    }
+    let trailers = body.trailers().await?.ok_or("no trailers")?;
+    if trailers["grpc-status"] != "0" {
+        return Err(format!("{trailers:?}").into());
+    }
+    Ok(T::decode(
+        decode_frame(&mut bytes)?.ok_or("empty response")?,
+    )?)
+}
+
+async fn call<T: Message + Default>(addr: &str, method: &str, q: impl Message) -> T {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(s) = TcpStream::connect(addr).await {
+                match rpc(s, method, &q).await {
+                    Ok(r) => return r,
+                    Err(err) if err.to_string().contains("no leader") => {}
+                    Err(err) => panic!("{method}: {err}"),
+                }
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{method} timed out at {addr}"))
+}
+
+fn key(i: usize) -> Vec<u8> {
+    format!("/keyspaces/tidb/{i}/value").into_bytes()
+}
+async fn read(addr: &str, i: usize) -> KeyValue {
+    let response: RangeResponse = call(
+        addr,
+        "KV/Range",
+        RangeRequest {
+            key: key(i),
+            ..Default::default()
+        },
+    )
+    .await;
+    response.kvs.into_iter().next().unwrap()
+}
+async fn cas(addr: &str, i: usize) {
+    let prev = read(addr, i).await;
+    let value = (prev.mod_revision + 1).to_be_bytes().to_vec();
+    let q = TxnRequest {
+        compare: vec![Compare {
+            key: key(i),
+            target: 2,
+            mod_revision: prev.mod_revision,
+            ..Default::default()
+        }],
+        success: vec![RequestOp {
+            request_put: Some(PutRequest {
+                key: key(i),
+                value: value.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        failure: vec![],
+    };
+    let r: TxnResponse = call(addr, "KV/Txn", q).await;
+    // A leader can commit before a lost reply. The retried compare must
+    // observe exactly the same single write in that case.
+    let current = read(addr, i).await;
+    assert_eq!(current.value, value);
+    assert_eq!(current.version, prev.version + 1);
+    assert_eq!(r.header.unwrap().revision, current.mod_revision);
+    assert_eq!(r.responses.len(), usize::from(r.succeeded));
+}
+
+async fn get(mut s: impl AsyncRead + AsyncWrite + Unpin, path: &str) -> String {
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"));
+    out
+}
+
+#[tokio::test]
+async fn dynamic_member_replacement_under_load() {
+    let mut c = Cluster::new(false);
+    c.launch();
+    let addr = c.addrs[1].clone();
+    // Single digit keyspaces 0..4 map to distinct FNV buckets modulo four.
+    for i in 0..4 {
+        let _: PutResponse = call(
+            &addr,
+            "KV/Put",
+            PutRequest {
+                key: key(i),
+                value: vec![i as u8],
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let progress = Arc::new(AtomicU64::new(0));
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let load = tokio::spawn({
+        let progress = progress.clone();
+        let addr = addr.clone();
+        async move {
+            for i in 0.. {
+                cas(&addr, i % 4).await;
+                progress.fetch_add(1, Ordering::Relaxed);
+                if stopped.try_recv().is_ok() {
+                    break;
+                }
+            }
+        }
+    });
+    let wait_for_progress = async |n| {
+        timeout(Duration::from_secs(15), async {
+            while progress.load(Ordering::Relaxed) <= n {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait_for_progress(0).await;
+    c.stop(3);
+    let removed: MemberListResponse =
+        call(&addr, "Cluster/MemberRemove", MemberRemoveRequest { id: 3 }).await;
+    assert_eq!(
+        removed.members.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let added: MemberAddResponse = call(
+        &addr,
+        "Cluster/MemberAdd",
+        MemberAddRequest {
+            peer_urls: vec![format!("http://{}", c.addrs[7])],
+            is_learner: false,
+        },
+    )
+    .await;
+    assert_eq!(added.member.unwrap().id, 4);
+    c.start(4, true);
+    timeout(Duration::from_secs(12), async {
+        while !(0..4).all(|i| c.dir.path().join(format!("node4/snap/{i}.snap")).exists()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("joiner did not install all shard snapshots");
+    wait_for_progress(progress.load(Ordering::Relaxed) + 4).await;
+    for i in 0..4 {
+        read(&c.addrs[3], i).await;
+    }
+    c.stop(1);
+    wait_for_progress(progress.load(Ordering::Relaxed) + 4).await;
+    stop.send(()).unwrap();
+    load.await.unwrap();
+    for i in 0..4 {
+        cas(&c.addrs[3], i).await;
+    }
+    c.stop(4);
+    c.start(4, false);
+    for i in 0..4 {
+        cas(&addr, i).await;
+    }
+    c.stop(2);
+    c.start(2, false);
+    for i in 0..4 {
+        cas(&c.addrs[3], i).await;
+    }
+    for node in [&addr, &c.addrs[3]] {
+        let list: MemberListResponse =
+            call(node, "Cluster/MemberList", MemberListRequest::default()).await;
+        assert_eq!(
+            list.members.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+    }
+}
+
+fn authority() -> (Certificate, KeyPair) {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    (params.self_signed(&key).unwrap(), key)
+}
+
+fn leaf(ca: &(Certificate, KeyPair)) -> (Certificate, KeyPair) {
+    let key = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    (params.signed_by(&key, &ca.0, &ca.1).unwrap(), key)
+}
+
+fn connector(ca: &Certificate, pair: Option<&(Certificate, KeyPair)>) -> TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let mut config = if let Some((cert, key)) = pair {
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        builder
+            .with_client_auth_cert(vec![cert.der().clone()], key.into())
+            .unwrap()
+    } else {
+        builder.with_no_client_auth()
+    };
+    config.alpn_protocols.push(b"h2".to_vec());
+    TlsConnector::from(Arc::new(config))
+}
+async fn connect(
+    addr: &str,
+    tls: &TlsConnector,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let stream = TcpStream::connect(addr).await?;
+    Ok(tls.connect("127.0.0.1".try_into()?, stream).await?)
+}
+
+#[tokio::test]
+async fn mtls_rotation_and_metrics() {
+    let ca = authority();
+    let first = leaf(&ca);
+    let client = connector(&ca.0, Some(&leaf(&ca)));
+    let mut c = Cluster::new(true);
+    let dir = c.dir.path().to_owned();
+    fs::write(dir.join("ca"), ca.0.pem()).unwrap();
+    fs::write(dir.join("cert"), first.0.pem()).unwrap();
+    fs::write(dir.join("key"), first.1.serialize_pem()).unwrap();
+    c.launch();
+    let addr = &c.addrs[0];
+    timeout(Duration::from_secs(10), async {
+        for i in 0..4 {
+            let q = PutRequest {
+                key: key(i),
+                value: vec![42],
+                ..Default::default()
+            };
+            loop {
+                if let Ok(s) = connect(addr, &client).await {
+                    assert_eq!(s.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                    if rpc::<PutResponse>(s, "KV/Put", &q).await.is_ok() {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for i in 0..4 {
+        let r: RangeResponse = rpc(
+            connect(&c.addrs[1], &client).await.unwrap(),
+            "KV/Range",
+            &RangeRequest {
+                key: key(i),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.kvs[0].value, [42]);
+    }
+    let list = MemberListRequest::default();
+    let r: MemberListResponse = rpc(
+        connect(addr, &client).await.unwrap(),
+        "Cluster/MemberList",
+        &list,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.members.len(), 3);
+    for m in r.members {
+        assert!(m.peer_urls[0].starts_with("https://"));
+        assert!(m.client_urls[0].starts_with("https://"));
+    }
+    for bad in [
+        connector(&ca.0, None),
+        connector(&ca.0, Some(&leaf(&authority()))),
+    ] {
+        if let Ok(mut s) = connect(&c.addrs[4], &bad).await {
+            // TLS 1.3 may deliver the authentication alert on the first read.
+            let err = timeout(Duration::from_secs(2), s.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+        if let Ok(s) = connect(addr, &bad).await {
+            assert!(rpc::<MemberListResponse>(s, "Cluster/MemberList", &list)
+                .await
+                .is_err());
+        }
+    }
+    assert!(rpc::<MemberAddResponse>(
+        connect(addr, &client).await.unwrap(),
+        "Cluster/MemberAdd",
+        &MemberAddRequest::default()
+    )
+    .await
+    .is_err());
+    let metrics = get(connect(&c.addrs[8], &client).await.unwrap(), "/metrics").await;
+    assert_eq!(metrics.matches("# TYPE ").count(), 10);
+    for family in [
+        "rpc_duration_seconds",
+        "rpc_errors_total",
+        "wal_sync_duration_seconds",
+        "wal_segments",
+        "wal_reclaimed_segments_total",
+        "snapshots_total",
+        "leader_changes_total",
+        "leader_shards",
+        "watch_streams",
+        "keyspace_quota_rejections_total",
+    ] {
+        assert!(metrics.contains(&format!("# TYPE etcd_plus_{family} ")));
+    }
+    assert!(metrics
+        .contains("etcd_plus_rpc_errors_total{method=\"MemberAdd\",code=\"InvalidArgument\"} 1"));
+    assert!(metrics.contains("etcd_plus_wal_segments 1"));
+    assert!(metrics.contains("etcd_plus_rpc_duration_seconds_bucket{method=\"Put\",le=\"+Inf\"}"));
+    assert!(get(connect(&c.addrs[8], &client).await.unwrap(), "/stats")
+        .await
+        .contains("rss_bytes"));
+
+    let second = leaf(&ca);
+    fs::write(dir.join("cert"), second.0.pem()).unwrap();
+    sleep(Duration::from_millis(1100)).await;
+    let s = connect(addr, &client).await.unwrap();
+    assert_eq!(
+        &s.get_ref().1.peer_certificates().unwrap()[0],
+        first.0.der()
+    );
+    fs::write(dir.join("key"), second.1.serialize_pem()).unwrap();
+    sleep(Duration::from_millis(1100)).await;
+    for a in [addr, &c.addrs[4], &c.addrs[8]] {
+        let s = connect(a, &client).await.unwrap();
+        assert_eq!(
+            &s.get_ref().1.peer_certificates().unwrap()[0],
+            second.0.der()
+        );
+    }
+    rpc::<MemberListResponse>(
+        connect(addr, &client).await.unwrap(),
+        "Cluster/MemberList",
+        &list,
+    )
+    .await
+    .unwrap();
+}

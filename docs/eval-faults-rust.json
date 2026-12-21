@@ -1,0 +1,48 @@
+[
+  {
+    "cycles_while_down": [
+      167,
+      90,
+      115
+    ],
+    "elapsed_ms": 21664,
+    "pass": true,
+    "retries": 53,
+    "scenario": "rolling",
+    "verified_per_node": 1070
+  },
+  {
+    "elapsed_ms": 4686,
+    "leased": 167,
+    "pass": true,
+    "scenario": "crash",
+    "verified_per_node": 500
+  },
+  {
+    "a_accepted": 52386,
+    "a_other_errors": 0,
+    "a_rejected": 79839,
+    "b_cycles": 545,
+    "b_errors": 0,
+    "b_p50_ms": 5.264965,
+    "b_p95_ms": 9.603246,
+    "b_p99_ms": 12.087512,
+    "elapsed_ms": 5208,
+    "pass": true,
+    "scenario": "isolation",
+    "shard": 12,
+    "tenants": [
+      "/keyspaces/tidb/1/test",
+      "/keyspaces/tidb/18/test"
+    ]
+  },
+  {
+    "attached_ms": 34,
+    "deletes": 500,
+    "elapsed_ms": 4156,
+    "last_delete_ms": 2066,
+    "pass": true,
+    "scenario": "expiry",
+    "shard_revision_batches": 27
+  }
+]

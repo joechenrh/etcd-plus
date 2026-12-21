@@ -1,0 +1,1826 @@
+use crate::{metrics, pb::*, shard::*, tls::Socket, wal::Wal, Config};
+use prost::Message as Prost;
+use raft::{
+    eraftpb::{
+        ConfChange, ConfChangeType, Entry, EntryType, HardState, Message, MessageType, Snapshot,
+    },
+    storage::MemStorage,
+    RawNode, StateRole, Storage,
+};
+use std::{
+    collections::HashMap,
+    fs, io,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{
+        mpsc::{self, UnboundedReceiver as Rx, UnboundedSender as Tx},
+        oneshot, watch, Semaphore,
+    },
+    time::{sleep, timeout},
+};
+pub fn shard_for_key(k: &[u8], n: usize) -> usize {
+    let Some(rest) = k.strip_prefix(ROOT) else {
+        return 0;
+    };
+    let ks = rest.split(|&b| b == b'/').next().unwrap();
+    if ks.is_empty() {
+        return 0;
+    }
+    ks.iter()
+        .fold(2166136261u32, |h, b| (h ^ *b as u32).wrapping_mul(16777619)) as usize
+        % n
+}
+
+pub fn spans_multiple_shards(k: &[u8], end: &[u8]) -> bool {
+    if end.is_empty() {
+        return false;
+    }
+    let Some((ks, _)) = split(k) else { return true };
+    !end.strip_prefix(&k[..ROOT.len() + ks.len()])
+        .is_some_and(|s| s.starts_with(b"/") || s == b"0")
+}
+
+#[derive(Clone, Prost)]
+struct Record {
+    #[prost(uint64, tag = "1")]
+    seq: u64,
+    #[prost(message, optional, tag = "2")]
+    hs: Option<HardState>,
+    #[prost(message, repeated, tag = "3")]
+    entries: Vec<Entry>,
+    #[prost(message, optional, tag = "4")]
+    snap: Option<Snapshot>,
+    #[prost(message, optional, tag = "5")]
+    bootstrap: Option<Membership>,
+}
+
+struct Disk {
+    records: Vec<(u32, Record)>,
+    done: oneshot::Sender<()>,
+}
+
+enum Write {
+    Batch(Disk),
+    Checkpoint(u32, u64),
+}
+
+fn batcher(wal: &mut Wal, mut checkpoints: HashMap<u32, u64>, mut rx: Rx<Write>) {
+    while let Some(first) = rx.blocking_recv() {
+        let mut done = vec![];
+        let mut gc = false;
+        for write in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match write {
+                Write::Batch(d) => {
+                    for (id, r) in d.records {
+                        wal.append(1, id, r.seq, &r.encode_to_vec()).unwrap()
+                    }
+                    done.push(d.done);
+                }
+                Write::Checkpoint(id, seq) => {
+                    checkpoints.insert(id, seq);
+                    gc = true;
+                }
+            }
+        }
+        if !done.is_empty() {
+            wal.sync().unwrap();
+            for tx in done {
+                let _ = tx.send(());
+            }
+        }
+        if gc {
+            wal.truncate_before(&checkpoints).unwrap()
+        }
+    }
+}
+
+async fn persist(tx: &Tx<Write>, records: Vec<(u32, Record)>) {
+    if records.is_empty() {
+        return;
+    }
+    let (done, rx) = oneshot::channel();
+    tx.send(Write::Batch(Disk { records, done })).unwrap();
+    rx.await.unwrap()
+}
+
+fn save_snapshot(
+    e: &Engine,
+    id: u32,
+    mut record: Record,
+    captured: Option<(Captured, Membership)>,
+) -> oneshot::Receiver<u64> {
+    let dir = e.cfg.dir.join("snap");
+    let disk = e.disk.clone();
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let snap = record.snap.as_mut().unwrap();
+        if let Some((capture, membership)) = captured {
+            let mut image = capture.image();
+            image.membership = Some(membership);
+            snap.data = image.encode_to_vec()
+        }
+        let index = snap.get_metadata().index;
+        let path = dir.join(format!("{id}.snap"));
+        let tmp = path.with_extension("tmp");
+        let result = (|| -> io::Result<()> {
+            fs::write(&tmp, record.encode_to_vec())?;
+            fs::File::open(&tmp)?.sync_all()?;
+            fs::rename(tmp, path)?;
+            fs::File::open(&dir)?.sync_all()
+        })();
+        metrics::SNAPSHOTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
+        result.unwrap();
+        let _ = disk.send(Write::Checkpoint(id, record.seq));
+        let _ = tx.send(index);
+    });
+    rx
+}
+
+type Response = oneshot::Sender<Reply>;
+enum Input {
+    Raft(Message),
+    SnapshotSent(u64, raft::SnapshotStatus),
+    Call(Command, Response),
+}
+
+struct Group {
+    id: u32,
+    node: RawNode<MemStorage>,
+    state: Arc<RwLock<Shard>>,
+    seq: u64,
+    applied: u64,
+    last_snap: u64,
+    pending: HashMap<Vec<u8>, (Instant, Command, Response)>,
+    reads: Vec<(u64, Vec<u8>)>,
+    ack: HashMap<u64, Instant>,
+    snapshotting: Option<oneshot::Receiver<u64>>,
+    term: u64,
+    membership: Membership,
+}
+
+fn unavailable() -> Error {
+    (14, "etcdserver: no leader".into())
+}
+
+struct Packet {
+    data: Vec<u8>,
+    sent: Option<oneshot::Sender<()>>,
+}
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
+struct PeerHandle {
+    connected: watch::Receiver<bool>,
+    packets: mpsc::Sender<Packet>,
+    inbound: mpsc::Sender<Socket>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for PeerHandle {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+
+pub enum MemberChange {
+    Add(String),
+    Remove(u64),
+}
+
+pub struct Engine {
+    pub cfg: Arc<Config>,
+    pub states: Vec<Arc<RwLock<Shard>>>,
+    workers: Vec<Tx<(usize, Input)>>,
+    disk: Tx<Write>,
+    leaders: Vec<AtomicU64>,
+    bound: RwLock<HashMap<i64, usize>>,
+    epoch: Instant,
+    peers: RwLock<HashMap<u64, PeerHandle>>,
+    memberships: RwLock<Vec<Membership>>,
+    changes: tokio::sync::Mutex<()>,
+    waiting: Mutex<HashMap<u64, Response>>,
+    next: AtomicU64,
+    pub grants: Mutex<HashMap<i64, (Lease, Option<usize>)>>,
+    quotas: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+fn packet(id: u64, kind: u8, shard: usize, data: &[u8]) -> Packet {
+    let mut b = Vec::with_capacity(data.len() + 17);
+    b.extend(((data.len() + 13) as u32).to_be_bytes());
+    b.extend(id.to_be_bytes());
+    b.push(kind);
+    b.extend((shard as u32).to_be_bytes());
+    b.extend(data);
+    Packet {
+        data: b,
+        sent: None,
+    }
+}
+
+impl Membership {
+    fn validate(&self, snap: &Snapshot) {
+        let voters = &snap.get_metadata().get_conf_state().voters;
+        assert_eq!(self.members.len(), voters.len());
+        assert!(self.members.iter().all(|p| voters.contains(&p.id)));
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        self.members.iter().any(|p| p.id == id)
+    }
+}
+
+impl Engine {
+    fn refresh_peers(self: &Arc<Self>) {
+        let memberships = self.memberships.read().unwrap();
+        let mut addresses = HashMap::new();
+        // A removed peer may still be needed by a shard later in the change.
+        for m in memberships.iter() {
+            if m.members.is_empty() {
+                addresses.extend(self.cfg.peers.iter().map(|(&id, a)| (id, a)));
+            } else if m.contains(self.cfg.id) {
+                addresses.extend(m.members.iter().map(|p| (p.id, &p.peer)));
+            }
+        }
+        addresses.remove(&self.cfg.id);
+        let mut peers = self.peers.write().unwrap();
+        peers.retain(|id, _| addresses.contains_key(id));
+        for (id, addr) in addresses {
+            peers.entry(id).or_insert_with(|| {
+                let (packets, rx) = mpsc::channel(512);
+                let (inbound, accepted) = mpsc::channel(1);
+                let (status, connected) = watch::channel(false);
+                let task = tokio::spawn(connection(
+                    self.clone(),
+                    id,
+                    addr.clone(),
+                    rx,
+                    accepted,
+                    status,
+                ));
+                PeerHandle {
+                    connected,
+                    packets,
+                    inbound,
+                    task,
+                }
+            });
+        }
+    }
+
+    pub fn members(&self) -> Vec<Member> {
+        self.memberships.read().unwrap()[0]
+            .members
+            .iter()
+            .map(|p| {
+                let client = self.cfg.clients.get(&p.id).unwrap_or(&p.client);
+                Member {
+                    id: p.id,
+                    name: p.id.to_string(),
+                    peer_urls: vec![format!("{}://{}", self.cfg.peer_tls.scheme(), p.peer)],
+                    client_urls: if client.is_empty() {
+                        vec![]
+                    } else {
+                        vec![format!("{}://{}", self.cfg.client_tls.scheme(), client)]
+                    },
+                    is_learner: false,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn change_member(&self, change: MemberChange) -> Result<u64, Error> {
+        let _guard = self.changes.lock().await;
+        let mut cc = ConfChange::default();
+        let add = matches!(change, MemberChange::Add(_));
+        {
+            let memberships = self.memberships.read().unwrap();
+            let first = &memberships[0];
+            match change {
+                MemberChange::Add(peer) => {
+                    let id = if let Some(p) = first.members.iter().find(|p| p.peer == peer) {
+                        if memberships.iter().all(|m| m.contains(p.id)) {
+                            return Err((6, "peer already exists".into()));
+                        }
+                        p.id
+                    } else {
+                        first.max_id + 1
+                    };
+                    if id > 65535 {
+                        return Err((8, "member IDs exhausted".into()));
+                    }
+                    let client = self.cfg.clients.get(&id).cloned().unwrap_or_default();
+                    cc.node_id = id;
+                    cc.context = PeerInfo { id, peer, client }.encode_to_vec();
+                    cc.set_change_type(ConfChangeType::AddNode);
+                }
+                MemberChange::Remove(id) => {
+                    if !memberships.iter().any(|m| m.contains(id)) {
+                        return Err((5, "unknown member".into()));
+                    }
+                    cc.node_id = id;
+                    cc.set_change_type(ConfChangeType::RemoveNode);
+                }
+            }
+        }
+        let id = cc.node_id;
+        timeout(Duration::from_secs(30), async {
+            for i in 0..self.states.len() {
+                let mut applied = false;
+                loop {
+                    if !applied {
+                        let cmd = Command {
+                            change: Some(cc.clone()),
+                            ..Default::default()
+                        };
+                        match self.call(i, cmd, false).await {
+                            Ok(_) => applied = true,
+                            Err((14, _)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if (applied || id == self.cfg.id)
+                        && self.memberships.read().unwrap()[i].contains(id) == add
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+            Ok(id)
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    pub fn leader_count(&self) -> usize {
+        self.leaders
+            .iter()
+            .filter(|l| l.load(Ordering::Relaxed) == self.cfg.id)
+            .count()
+    }
+
+    pub async fn export(&self, i: usize) -> Result<(i64, bytes::Bytes), Error> {
+        let data = self
+            .call(
+                i,
+                Command {
+                    export: true,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await?;
+        let data = bytes::Bytes::from(data);
+        let rev = i64::from_be_bytes(data.get(..8).ok_or_else(unavailable)?.try_into().unwrap());
+        Ok((rev, data.slice(8..)))
+    }
+
+    pub async fn start(cfg: Arc<Config>, listener: TcpListener) -> Arc<Self> {
+        let n = cfg.shards;
+        let count = n.min(4.max(std::thread::available_parallelism().unwrap().get() * 2));
+        let mut groups: Vec<Vec<Group>> = (0..count).map(|_| vec![]).collect();
+        let mut states = vec![];
+        let mut stores = vec![];
+        let mut seq = vec![0; n];
+        let initial = Membership {
+            max_id: *cfg.peers.keys().next_back().unwrap(),
+            members: cfg
+                .peers
+                .iter()
+                .map(|(&id, peer)| PeerInfo {
+                    id,
+                    peer: peer.clone(),
+                    client: cfg.clients.get(&id).cloned().unwrap_or_default(),
+                })
+                .collect(),
+        };
+        let mut memberships = vec![
+            if cfg.join {
+                Membership::default()
+            } else {
+                initial.clone()
+            };
+            n
+        ];
+        let mut checkpoints = HashMap::new();
+        let mut bound = HashMap::new();
+        let dir = cfg.dir.join("snap");
+        fs::create_dir_all(&dir).unwrap();
+        fs::File::open(&cfg.dir).unwrap().sync_all().unwrap();
+        for i in 0..n {
+            let store = MemStorage::new();
+            let mut s = Shard::new(cfg.retain);
+            let mut path = dir.join(format!("{i}.snap"));
+            if !path.try_exists().unwrap() {
+                path = cfg.dir.join(format!("{i}.snap"))
+            }
+            if path.try_exists().unwrap() {
+                let bytes = fs::read(path).unwrap();
+                // metabackup wraps the exported image in a bare genesis Snapshot.
+                let r = if bytes.first() == Some(&0x0a) {
+                    let snap = Snapshot::decode(bytes.as_slice()).unwrap();
+                    let meta = snap.get_metadata();
+                    assert_eq!((meta.index, meta.term), (1, 1));
+                    Record {
+                        hs: Some(HardState {
+                            term: 1,
+                            commit: 1,
+                            ..Default::default()
+                        }),
+                        snap: Some(snap),
+                        ..Default::default()
+                    }
+                } else {
+                    Record::decode(bytes.as_slice()).unwrap()
+                };
+                let snap = r.snap.unwrap();
+                let mut image = Image::decode(snap.data.as_slice()).unwrap();
+                memberships[i] = image.membership.take().unwrap_or_else(|| initial.clone());
+                memberships[i].validate(&snap);
+                s.restore(image);
+                store.wl().apply_snapshot(snap).unwrap();
+                store.wl().append(&r.entries).unwrap();
+                store.wl().set_hardstate(r.hs.unwrap());
+                seq[i] = r.seq;
+                checkpoints.insert(i as u32, r.seq);
+            }
+            bound.extend(s.leases.keys().map(|&id| (id, i)));
+            states.push(Arc::new(RwLock::new(s)));
+            stores.push(store)
+        }
+        let mut wal = Wal::open(&cfg.dir, |_, id, b| {
+            let r = Record::decode(b)?;
+            let i = id as usize;
+            if r.seq > seq[i] {
+                assert_eq!(seq[i] + 1, r.seq);
+                seq[i] = r.seq;
+                if let Some(m) = r.bootstrap {
+                    memberships[i] = m;
+                }
+                let mut w = stores[i].wl();
+                w.append(&r.entries).unwrap();
+                if let Some(h) = r.hs {
+                    w.set_hardstate(h)
+                }
+            }
+            Ok(r.seq)
+        })
+        .unwrap();
+        let (disk, rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || batcher(&mut wal, checkpoints, rx));
+        let mut bootstrap = vec![];
+        for (i, store) in stores.into_iter().enumerate() {
+            if seq[i] == 0 && store.first_index().unwrap() == 1 {
+                seq[i] = 1;
+                bootstrap.push((
+                    i as u32,
+                    Record {
+                        seq: 1,
+                        bootstrap: Some(memberships[i].clone()),
+                        ..Default::default()
+                    },
+                ));
+            }
+            store.wl().set_conf_state(raft::eraftpb::ConfState {
+                voters: memberships[i].members.iter().map(|p| p.id).collect(),
+                ..Default::default()
+            });
+            let applied = store.first_index().unwrap() - 1;
+            let preferred = cfg.peers.keys().nth(i % cfg.peers.len()) == Some(&cfg.id);
+            let config = raft::Config {
+                id: cfg.id,
+                min_election_tick: if preferred { 20 } else { 30 },
+                max_election_tick: if preferred { 26 } else { 40 },
+                applied,
+                check_quorum: true,
+                pre_vote: true,
+                election_tick: 20,
+                heartbeat_tick: 2,
+                max_size_per_msg: 4 << 20,
+                ..Default::default()
+            };
+            let node = RawNode::new(
+                &config,
+                store,
+                &slog::Logger::root(slog::Discard, slog::o!()),
+            )
+            .unwrap();
+            groups[i % count].push(Group {
+                id: i as u32,
+                node,
+                state: states[i].clone(),
+                seq: seq[i],
+                applied,
+                last_snap: applied,
+                pending: HashMap::new(),
+                reads: vec![],
+                ack: HashMap::new(),
+                snapshotting: None,
+                term: 0,
+                membership: memberships[i].clone(),
+            });
+        }
+        let (workers, inputs): (Vec<_>, Vec<_>) =
+            (0..count).map(|_| mpsc::unbounded_channel()).unzip();
+        persist(&disk, bootstrap).await;
+        let e = Arc::new(Self {
+            memberships: RwLock::new(memberships),
+            changes: Default::default(),
+            cfg,
+            leaders: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            bound: RwLock::new(bound),
+            epoch: Instant::now(),
+            workers,
+            states,
+            disk,
+            peers: Default::default(),
+            waiting: Mutex::default(),
+            next: AtomicU64::new(now() as u64 * 1000),
+            grants: Mutex::default(),
+            quotas: Mutex::default(),
+        });
+        // Replay committed configuration changes before accepting MemberList.
+        for gs in &mut groups {
+            flush(&e, gs).await;
+        }
+        e.refresh_peers();
+        for (gs, input) in groups.into_iter().zip(inputs) {
+            tokio::spawn(worker(e.clone(), gs, input));
+        }
+        let engine = e.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let e = engine.clone();
+                tokio::spawn(async move {
+                    let Ok(mut s) = e.cfg.peer_tls.accept(s).await else {
+                        return;
+                    };
+                    if let Ok(Ok(id)) = timeout(Duration::from_secs(3), s.read_u64()).await {
+                        if id < e.cfg.id {
+                            if let Some(peer) = e.peers.read().unwrap().get(&id) {
+                                let _ = peer.inbound.try_send(s);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        e
+    }
+
+    fn id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn send(&self, i: usize, input: Input) {
+        self.workers[i % self.workers.len()]
+            .send((i, input))
+            .unwrap()
+    }
+
+    async fn call(&self, i: usize, c: Command, forwarded: bool) -> Reply {
+        if c.is_read() {
+            let state = self.states[i].read().unwrap();
+            if state.has_valid_lease() {
+                return state.read(&c);
+            }
+        }
+        let mut permits = vec![];
+        if self.cfg.quota > 0 {
+            if let Some(op) = &c.op {
+                let mut keys = std::collections::BTreeSet::new();
+                op.visit(&mut |k, mutation| {
+                    if mutation.is_some() {
+                        if let Some((ks, _)) = split(k) {
+                            keys.insert(ks.to_owned());
+                        }
+                    }
+                });
+                let mut quotas = self.quotas.lock().unwrap();
+                for key in keys {
+                    let q = quotas
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.quota)));
+                    permits.push(q.clone().try_acquire_owned().map_err(|_| {
+                        metrics::REJECTIONS.fetch_add(1, Ordering::Relaxed);
+                        (8, "too many requests for keyspace".into())
+                    })?)
+                }
+            }
+        }
+        // This hint only routes requests. The destination rechecks leadership and never forwards twice.
+        let leader = self.leaders[i].load(Ordering::Relaxed);
+        if !forwarded && leader != 0 && leader != self.cfg.id {
+            return self.remote(leader, 1, i, c.encode_to_vec()).await;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(i, Input::Call(c, tx));
+        timeout(Duration::from_secs(4), rx)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?
+    }
+
+    async fn remote(&self, to: u64, kind: u8, i: usize, data: Vec<u8>) -> Reply {
+        let (peer, mut connected) = {
+            let peers = self.peers.read().unwrap();
+            let handle = peers.get(&to).ok_or_else(unavailable)?;
+            (handle.packets.clone(), handle.connected.clone())
+        };
+        if !*connected.borrow_and_update() {
+            return Err(unavailable());
+        }
+        let id = self.id();
+        // Queueing and waiting for the reply share one deadline. Register the
+        // waiter before publishing the packet so a fast reply cannot race it.
+        let request = async {
+            let permit = peer.reserve().await.map_err(|_| unavailable())?;
+            let (tx, rx) = oneshot::channel();
+            {
+                // Keep publication on this connection. A disconnect drains its queue.
+                let state = connected.borrow();
+                if state.has_changed() || !*state {
+                    return Err(unavailable());
+                }
+                self.waiting.lock().unwrap().insert(id, tx);
+                permit.send(packet(id, kind, i, &data));
+            }
+            rx.await.map_err(|_| unavailable())?
+        };
+        // A dead peer cannot answer. Let the caller retry through the new
+        // leader without replaying a possibly committed write ourselves.
+        let mut changes = connected.clone();
+        let result = tokio::select! {
+            result = timeout(FORWARD_TIMEOUT, request) => result.unwrap_or_else(|_| Err(unavailable())),
+            _ = changes.changed() => Err(unavailable()),
+        };
+        self.waiting.lock().unwrap().remove(&id);
+        result
+    }
+
+    fn local_leases(&self) -> LeaseLeasesResponse {
+        let leases = self
+            .grants
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&id, (l, b))| {
+                (b.is_none() && l.remaining() > 0).then_some(LeaseStatus { id })
+            })
+            .collect();
+        LeaseLeasesResponse {
+            header: header(1),
+            leases,
+        }
+    }
+
+    pub async fn list(&self) -> Reply {
+        let mut out = self.local_leases();
+        let peers: Vec<_> = self.peers.read().unwrap().keys().copied().collect();
+        for peer in peers {
+            let data = self.remote(peer, 5, 0, vec![]).await?;
+            out.leases.extend(
+                LeaseLeasesResponse::decode(data.as_slice())
+                    .map_err(|_| unavailable())?
+                    .leases,
+            )
+        }
+        for s in &self.states {
+            out.leases.extend(
+                s.read()
+                    .unwrap()
+                    .leases
+                    .keys()
+                    .map(|&id| LeaseStatus { id }),
+            )
+        }
+        out.leases.sort_by_key(|l| l.id);
+        out.leases.dedup_by_key(|l| l.id);
+        Ok(out.encode_to_vec())
+    }
+
+    pub fn grant(&self, q: LeaseGrantRequest) -> Result<LeaseGrantResponse, Error> {
+        let id = if q.id == 0 {
+            ((self.cfg.id << 48) | (self.id() & 0xffffffffffff)) as i64
+        } else {
+            q.id
+        };
+        if q.ttl > 9_000_000_000 {
+            return Err(invalid("too large lease TTL"));
+        }
+        let ttl = q.ttl.max(1);
+        let mut g = self.grants.lock().unwrap();
+        if g.contains_key(&id) || self.locate(id).is_some() {
+            return Err((6, "etcdserver: lease already exists".into()));
+        }
+        g.insert(id, (Lease::new(ttl), None));
+        Ok(LeaseGrantResponse {
+            id,
+            ttl,
+            header: header(1),
+            ..Default::default()
+        })
+    }
+
+    fn locate(&self, id: i64) -> Option<usize> {
+        self.bound.read().unwrap().get(&id).copied()
+    }
+
+    fn creator(&self, id: i64) -> u64 {
+        let node = (id as u64) >> 48;
+        if node == 0 {
+            self.cfg.id
+        } else {
+            node
+        }
+    }
+
+    fn claim(&self, id: i64, i: usize) -> Reply {
+        let mut g = self.grants.lock().unwrap();
+        let (l, b) = g.get_mut(&id).ok_or_else(missing)?;
+        if b.is_some() || l.remaining() == 0 {
+            return Err(missing());
+        }
+        *b = Some(i);
+        Ok(LeaseGrantRequest { id, ttl: l.ttl }.encode_to_vec())
+    }
+
+    pub async fn execute(&self, op: RequestOp) -> Reply {
+        let mut shard = None;
+        let mut invalid_key = false;
+        let mut leases = vec![];
+        op.visit(&mut |k, l| {
+            let i = shard_for_key(k, self.cfg.shards);
+            if k.is_empty() || shard.replace(i).is_some_and(|x| x != i) {
+                invalid_key = true
+            }
+            if let Some(id) = l.filter(|id| *id != 0 && !leases.contains(id)) {
+                leases.push(id)
+            }
+        });
+        if invalid_key {
+            return Err(invalid("empty key or cross-shard transaction"));
+        }
+        let i = shard.unwrap_or(0);
+        let mut c = Command {
+            op: Some(op),
+            ..Default::default()
+        };
+        for id in leases {
+            if self.states[i].read().unwrap().leases.contains_key(&id) {
+                continue;
+            }
+            let node = self.creator(id);
+            let result = if node == self.cfg.id {
+                self.claim(id, i)
+            } else {
+                self.remote(node, 2, i, id.to_be_bytes().to_vec()).await
+            };
+            if let Ok(b) = result {
+                c.grants
+                    .push(LeaseGrantRequest::decode(b.as_slice()).unwrap())
+            }
+        }
+        self.call(i, c, false).await
+    }
+
+    pub async fn compact(&self, revision: i64) -> Reply {
+        if revision <= 0 {
+            return Err(invalid("invalid revision"));
+        }
+        self.call(
+            0,
+            Command {
+                compact: revision,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+    }
+
+    pub async fn lease(&self, c: Command, local: bool) -> Reply {
+        let id = c.lookup.as_ref().map_or_else(|| c.revoke[0], |q| q.id);
+        let mut shard = self.locate(id);
+        if shard.is_none() {
+            let node = self.creator(id);
+            if !local && node != self.cfg.id {
+                return self.remote(node, 3, 0, c.encode_to_vec()).await;
+            }
+            let mut g = self.grants.lock().unwrap();
+            let (l, b) = g.get(&id).ok_or_else(missing)?;
+            if let Some(i) = b.filter(|_| !c.renew) {
+                shard = Some(i)
+            } else {
+                if l.remaining() == 0 {
+                    return Err(missing());
+                }
+                if c.lookup.is_some() {
+                    if c.renew {
+                        l.renew()
+                    }
+                    return Ok(LeaseTimeToLiveResponse {
+                        id,
+                        ttl: l.remaining(),
+                        granted_ttl: l.ttl,
+                        header: header(1),
+                        ..Default::default()
+                    }
+                    .encode_to_vec());
+                }
+                g.remove(&id);
+                return Ok(LeaseRevokeResponse { header: header(1) }.encode_to_vec());
+            }
+        }
+        let revoke = c.lookup.is_none();
+        let result = self.call(shard.unwrap(), c, false).await;
+        if revoke && result.is_ok() {
+            self.grants.lock().unwrap().remove(&id);
+        }
+        result
+    }
+}
+
+async fn connection(
+    e: Arc<Engine>,
+    id: u64,
+    addr: String,
+    mut rx: mpsc::Receiver<Packet>,
+    mut accepted: mpsc::Receiver<Socket>,
+    status: watch::Sender<bool>,
+) {
+    loop {
+        let stream = if id < e.cfg.id {
+            let Some(s) = accepted.recv().await else {
+                return;
+            };
+            s
+        } else {
+            match timeout(Duration::from_secs(2), e.cfg.peer_tls.connect(&addr)).await {
+                Ok(Ok(mut s)) => {
+                    if s.write_u64(e.cfg.id).await.is_err() {
+                        continue;
+                    }
+                    s
+                }
+                _ => {
+                    sleep(Duration::from_millis(100)).await;
+                    while rx.try_recv().is_ok() {}
+                    continue;
+                }
+            }
+        };
+        let (r, w) = tokio::io::split(stream);
+        status.send_replace(true);
+        tokio::select! {
+            _ = reader(e.clone(), id, r) => {},
+            _ = writer(w, &mut rx) => {}
+        }
+        status.send_replace(false);
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+async fn writer(
+    mut s: tokio::io::WriteHalf<Socket>,
+    rx: &mut mpsc::Receiver<Packet>,
+) -> io::Result<()> {
+    let mut buf = Vec::new();
+    while let Some(p) = rx.recv().await {
+        buf.clear();
+        let mut sent = Vec::new();
+        sent.extend(p.sent);
+        buf.extend(p.data);
+        while buf.len() < 1 << 20 {
+            if let Ok(p) = rx.try_recv() {
+                sent.extend(p.sent);
+                buf.extend(p.data)
+            } else {
+                break;
+            }
+        }
+        s.write_all(&buf).await?;
+        for tx in sent {
+            let _ = tx.send(());
+        }
+    }
+    Ok(())
+}
+
+async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -> io::Result<()> {
+    loop {
+        let n = s.read_u32().await? as usize;
+        if !(13..=128 << 20).contains(&n) {
+            return Ok(());
+        }
+        let id = s.read_u64().await?;
+        let kind = s.read_u8().await?;
+        let i = s.read_u32().await? as usize;
+        let mut data = vec![0; n - 13];
+        s.read_exact(&mut data).await?;
+        if kind == 4 {
+            if let Some(tx) = e.waiting.lock().unwrap().remove(&id) {
+                let _ = tx.send(if i == 0 {
+                    Ok(data)
+                } else {
+                    Err((i as u8, String::from_utf8_lossy(&data).into()))
+                });
+            }
+            continue;
+        }
+        if i >= e.cfg.shards {
+            return Ok(());
+        }
+        if kind == 0 {
+            let m = Message::decode(data.as_slice())?;
+            if m.to == e.cfg.id && m.from == peer {
+                e.send(i, Input::Raft(m))
+            }
+            continue;
+        }
+        let Some(tx) = e
+            .peers
+            .read()
+            .unwrap()
+            .get(&peer)
+            .map(|p| p.packets.clone())
+        else {
+            return Ok(());
+        };
+        let e = e.clone();
+        tokio::spawn(async move {
+            let b = &data[..];
+            let r = if kind == 5 {
+                Ok(e.local_leases().encode_to_vec())
+            } else if kind == 2 && b.len() == 8 {
+                e.claim(i64::from_be_bytes(b.try_into().unwrap()), i)
+            } else if let Ok(c) = Command::decode(b) {
+                match kind {
+                    1 => e.call(i, c, true).await,
+                    3 if c.lookup.is_some() || !c.revoke.is_empty() => e.lease(c, true).await,
+                    _ => Err(invalid("bad command")),
+                }
+            } else {
+                Err(invalid("bad packet"))
+            };
+            let (code, out) = match r {
+                Ok(b) => (0, b),
+                Err((code, msg)) => (code as usize, msg.into_bytes()),
+            };
+            // A forwarded write may already have committed. A full Raft queue
+            // must not silently discard its result during a burst.
+            let _ = timeout(FORWARD_TIMEOUT, tx.send(packet(id, 4, code, &out))).await;
+        });
+    }
+}
+
+impl Command {
+    fn is_read(&self) -> bool {
+        self.export || self.lookup.is_some() || self.op.as_ref().is_some_and(RequestOp::read_only)
+    }
+}
+
+fn quorum_time(ack: &HashMap<u64, Instant>, voters: usize) -> Option<Instant> {
+    let mut times: Vec<_> = ack.values().copied().collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    times.get(voters / 2).copied()
+}
+
+impl Group {
+    fn update_leader(&self, e: &Engine) {
+        let leader = self.node.raft.leader_id;
+        if e.leaders[self.id as usize].swap(leader, Ordering::Relaxed) != leader {
+            metrics::CHANGES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn update_membership(&mut self, e: &Arc<Engine>) {
+        self.invalidate();
+        e.memberships.write().unwrap()[self.id as usize] = self.membership.clone();
+        e.refresh_peers();
+    }
+
+    fn propose_change(&mut self, key: Vec<u8>, cc: &ConfChange) -> Result<bool, Error> {
+        if self.node.raft.has_pending_conf() {
+            return Err(unavailable());
+        }
+        let add = cc.get_change_type() == ConfChangeType::AddNode;
+        if add {
+            let p =
+                PeerInfo::decode(cc.context.as_slice()).map_err(|_| invalid("invalid member"))?;
+            if self.membership.members.contains(&p) {
+                return Ok(false);
+            }
+            if p.id != cc.node_id
+                || p.id <= self.membership.max_id
+                || self.membership.members.iter().any(|m| m.peer == p.peer)
+            {
+                return Err((6, "member already exists".into()));
+            }
+        } else if !self.membership.contains(cc.node_id) {
+            return Ok(false);
+        } else if self.membership.members.len() == 1 {
+            return Err(invalid("cannot remove last voter"));
+        }
+        self.node
+            .propose_conf_change(key, cc.clone())
+            .map_err(|_| unavailable())?;
+        Ok(true)
+    }
+
+    fn apply_change(&mut self, e: &Arc<Engine>, ent: &Entry) {
+        let cc = ConfChange::decode(ent.data.as_slice()).unwrap();
+        let conf = self.node.apply_conf_change(&cc).unwrap();
+        if cc.get_change_type() == ConfChangeType::AddNode {
+            let p = PeerInfo::decode(cc.context.as_slice()).unwrap();
+            self.membership.max_id = self.membership.max_id.max(p.id);
+            self.membership.members.push(p);
+        } else {
+            self.membership.members.retain(|p| p.id != cc.node_id);
+            if cc.node_id == e.cfg.id && self.leader() {
+                let term = self.node.raft.term;
+                self.node.raft.become_follower(term, 0);
+                self.update_leader(e);
+            }
+        }
+        self.node.store().wl().set_conf_state(conf);
+        self.update_membership(e);
+        if let Some((_, _, tx)) = self.pending.remove(&ent.context) {
+            let _ = tx.send(Ok(vec![]));
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.ack.clear();
+        self.state.write().unwrap().lease_until = None;
+    }
+
+    fn publish(&mut self, e: &Engine) {
+        if !self.leader() {
+            return;
+        }
+        self.ack.insert(e.cfg.id, Instant::now());
+        let mut state = self.state.write().unwrap();
+        state.lead_commit_index = self.node.raft.raft_log.committed;
+        state.applied = self.applied;
+        if self.node.raft.apply_to_current_term() {
+            state.lease_until = quorum_time(&self.ack, self.membership.members.len())
+                .map(|t| t + Duration::from_millis(450));
+        }
+    }
+
+    fn step(&mut self, e: &Engine, mut m: Message) {
+        use MessageType::*;
+        let from = m.from;
+        let kind = m.get_msg_type();
+        let was_leader = self.leader();
+        if was_leader && m.term > self.node.raft.term {
+            self.invalidate()
+        }
+        let response = matches!(kind, MsgAppendResponse | MsgHeartbeatResponse);
+        let request = matches!(kind, MsgAppend | MsgHeartbeat);
+        // Echo the leader's monotonic send time. Delayed replies must not renew a partitioned leader's lease.
+        let stamp = if (response || request) && m.context.len() == 8 {
+            Some(m.take_context())
+        } else {
+            None
+        };
+        if was_leader && response && m.term == self.node.raft.term && self.membership.contains(from)
+        {
+            if let Some(bytes) = &stamp {
+                let sent = e.epoch
+                    + Duration::from_nanos(u64::from_be_bytes(
+                        bytes.as_slice().try_into().unwrap(),
+                    ));
+                let t = self.ack.entry(from).or_insert(sent);
+                *t = (*t).max(sent);
+            }
+        }
+        // The initial voters were bootstrapped outside the log. An empty joiner
+        // needs a snapshot before it can interpret incremental changes.
+        if request && self.membership.members.is_empty() && self.node.raft.snap().is_none() {
+            self.node.raft.pending_request_snapshot = 1;
+        }
+        let start = self.node.raft.msgs.len();
+        let _ = self.node.step(m);
+        self.update_leader(e);
+        if request {
+            if let Some(bytes) = stamp {
+                for reply in self.node.raft.msgs.iter_mut().skip(start) {
+                    if reply.to == from
+                        && matches!(
+                            reply.get_msg_type(),
+                            MsgAppendResponse | MsgHeartbeatResponse
+                        )
+                    {
+                        reply.context = bytes.clone()
+                    }
+                }
+            }
+        }
+        if was_leader && !self.leader() {
+            self.invalidate()
+        }
+        if self.leader() {
+            self.publish(e)
+        }
+    }
+
+    fn leader(&self) -> bool {
+        self.node.raft.state == StateRole::Leader
+    }
+
+    fn request(&mut self, e: &Engine, c: Command, tx: Response) {
+        if !self.leader() {
+            let _ = tx.send(Err(unavailable()));
+            return;
+        }
+        let read = c.is_read();
+        let mut key = e.cfg.id.to_be_bytes().to_vec();
+        key.extend(e.id().to_be_bytes());
+        if let Some(cc) = &c.change {
+            match self.propose_change(key.clone(), cc) {
+                Ok(true) => {}
+                result => {
+                    let _ = tx.send(result.map(|_| vec![]));
+                    return;
+                }
+            }
+        } else if read {
+            self.node.read_index(key.clone())
+        } else if self.node.propose(key.clone(), c.encode_to_vec()).is_err() {
+            let _ = tx.send(Err(unavailable()));
+            return;
+        }
+        self.pending.insert(key, (Instant::now(), c, tx));
+    }
+
+    fn tick(&mut self, e: &Engine) {
+        if self.id == 0 {
+            e.grants
+                .lock()
+                .unwrap()
+                .retain(|_, (l, _)| l.remaining() > 0)
+        }
+        let was_leader = self.leader();
+        self.node.tick();
+        self.update_leader(e);
+        self.pending
+            .retain(|_, (t, _, _)| t.elapsed() < Duration::from_secs(4));
+        if !self.leader() {
+            if was_leader {
+                self.invalidate()
+            }
+            return;
+        }
+        if self.term != self.node.raft.term {
+            self.term = self.node.raft.term;
+            for l in self.state.read().unwrap().leases.values() {
+                l.renew()
+            }
+        }
+        self.publish(e);
+        let revoke: Vec<_> = self
+            .state
+            .read()
+            .unwrap()
+            .leases
+            .iter()
+            .filter_map(|(&id, l)| (l.remaining() == 0).then_some(id))
+            .collect();
+        if !revoke.is_empty() {
+            self.request(
+                e,
+                Command {
+                    revoke,
+                    ..Default::default()
+                },
+                oneshot::channel().0,
+            )
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut s = Snapshot::default();
+        let meta = s.mut_metadata();
+        meta.index = self.applied;
+        meta.term = self.node.store().term(self.applied).unwrap();
+        meta.conf_state = Some(self.node.store().initial_state().unwrap().conf_state);
+        s
+    }
+
+    fn transmit(&self, e: &Engine, msgs: Vec<Message>) {
+        for mut m in msgs {
+            if matches!(
+                m.get_msg_type(),
+                MessageType::MsgAppend | MessageType::MsgHeartbeat
+            ) && m.context.is_empty()
+            {
+                m.context = (e.epoch.elapsed().as_nanos() as u64).to_be_bytes().to_vec()
+            }
+            if m.get_msg_type() == MessageType::MsgSnapshot {
+                let mut snap = self.snapshot();
+                let capture = self.state.read().unwrap().capture();
+                let mut image = capture.image();
+                image.membership = Some(self.membership.clone());
+                snap.data = image.encode_to_vec();
+                m.snapshot = Some(snap)
+            }
+            let i = self.id as usize;
+            let mut outgoing = packet(0, 0, i, &m.encode_to_vec());
+            if m.get_msg_type() == MessageType::MsgSnapshot {
+                let (tx, rx) = oneshot::channel();
+                outgoing.sent = Some(tx);
+                let worker = e.workers[i % e.workers.len()].clone();
+                let to = m.to;
+                tokio::spawn(async move {
+                    let status = if rx.await.is_ok() {
+                        raft::SnapshotStatus::Finish
+                    } else {
+                        raft::SnapshotStatus::Failure
+                    };
+                    let _ = worker.send((i, Input::SnapshotSent(to, status)));
+                });
+            }
+            if let Some(peer) = e.peers.read().unwrap().get(&m.to) {
+                let _ = peer.packets.try_send(outgoing);
+            }
+        }
+    }
+
+    fn apply(&mut self, e: &Arc<Engine>, entries: Vec<Entry>) {
+        for ent in entries {
+            self.applied = ent.index;
+            if ent.data.is_empty() {
+                continue;
+            }
+            if ent.get_entry_type() == EntryType::EntryConfChange {
+                self.apply_change(e, &ent);
+                continue;
+            }
+            let c = Command::decode(ent.data.as_slice()).unwrap();
+            let mut state = self.state.write().unwrap();
+            let r = state.apply(&c);
+            if !c.grants.is_empty() || !c.revoke.is_empty() {
+                let mut g = e.grants.lock().unwrap();
+                let mut bound = e.bound.write().unwrap();
+                for grant in &c.grants {
+                    if state.leases.contains_key(&grant.id) {
+                        bound.insert(grant.id, self.id as usize);
+                        g.remove(&grant.id);
+                    } else if let Some((_, b)) = g.get_mut(&grant.id) {
+                        *b = None
+                    }
+                }
+                for id in &c.revoke {
+                    bound.remove(id);
+                }
+            }
+            drop(state);
+            if let Some((_, _, tx)) = self.pending.remove(&ent.context) {
+                let _ = tx.send(r);
+            }
+        }
+    }
+
+    fn checkpoint(&mut self, e: &Engine) {
+        if let Some(rx) = &mut self.snapshotting {
+            match rx.try_recv() {
+                Ok(index) => {
+                    self.node.store().wl().compact(index).unwrap();
+                    self.last_snap = index;
+                    self.snapshotting = None
+                }
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                Err(err) => panic!("snapshot failed: {err}"),
+            }
+        }
+        if self.applied >= self.last_snap + 5000 {
+            // The checkpoint skips WAL records that may also contain unapplied entries.
+            // Keep that suffix so restart can replay it.
+            let entries = self
+                .node
+                .raft
+                .raft_log
+                .entries(
+                    self.applied + 1,
+                    None,
+                    raft::GetEntriesContext::empty(false),
+                )
+                .unwrap();
+            let record = Record {
+                seq: self.seq,
+                hs: Some(self.node.raft.hard_state()),
+                snap: Some(self.snapshot()),
+                bootstrap: None,
+                entries,
+            };
+            let capture = self.state.read().unwrap().capture();
+            self.snapshotting = Some(save_snapshot(
+                e,
+                self.id,
+                record,
+                Some((capture, self.membership.clone())),
+            ));
+        }
+    }
+
+    async fn install(&mut self, e: &Arc<Engine>, s: Snapshot) {
+        if let Some(rx) = self.snapshotting.take() {
+            rx.await.unwrap();
+        }
+        self.seq += 1;
+        let mut h = self.node.raft.hard_state();
+        h.commit = s.get_metadata().index;
+        let record = Record {
+            seq: self.seq,
+            hs: Some(h),
+            snap: Some(s.clone()),
+            ..Default::default()
+        };
+        self.applied = save_snapshot(e, self.id, record, None).await.unwrap();
+        self.last_snap = self.applied;
+        let mut image = Image::decode(s.data.as_slice()).unwrap();
+        self.membership = image.membership.take().unwrap();
+        self.membership.validate(&s);
+        self.update_membership(e);
+        let mut state = self.state.write().unwrap();
+        let mut bound = e.bound.write().unwrap();
+        for id in state.leases.keys() {
+            bound.remove(id);
+        }
+        state.restore(image);
+        bound.extend(state.leases.keys().map(|&id| (id, self.id as usize)));
+        self.node.store().wl().apply_snapshot(s).unwrap();
+    }
+
+    async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) {
+        let msgs = rd.take_messages();
+        {
+            let mut w = self.node.store().wl();
+            w.append(rd.entries()).unwrap();
+            if let Some(h) = rd.hs() {
+                w.set_hardstate(h.clone())
+            }
+        }
+        self.transmit(e, msgs);
+        self.transmit(e, rd.take_persisted_messages());
+        self.reads.extend(
+            rd.take_read_states()
+                .into_iter()
+                .map(|r| (r.index, r.request_ctx)),
+        );
+        self.apply(e, rd.take_committed_entries());
+        let mut light = self.node.advance(rd);
+        if let Some(index) = light.commit_index() {
+            self.state.write().unwrap().lead_commit_index = index;
+            self.node.store().wl().mut_hard_state().commit = index;
+            // LightReady commit advances are absent from the previously synced WAL batch.
+            if light
+                .committed_entries()
+                .iter()
+                .any(|ent| ent.get_entry_type() == EntryType::EntryConfChange)
+            {
+                self.seq += 1;
+                let record = Record {
+                    seq: self.seq,
+                    hs: Some(self.node.raft.hard_state()),
+                    ..Default::default()
+                };
+                persist(&e.disk, vec![(self.id, record)]).await;
+            }
+        }
+        self.transmit(e, light.take_messages());
+        self.apply(e, light.take_committed_entries());
+        self.node.advance_apply();
+        for (index, key) in std::mem::take(&mut self.reads) {
+            if index > self.applied {
+                self.reads.push((index, key));
+                continue;
+            }
+            if let Some((_, c, tx)) = self.pending.remove(&key) {
+                let _ = tx.send(self.state.read().unwrap().read(&c));
+            }
+        }
+        self.publish(e);
+    }
+}
+
+async fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
+    loop {
+        let mut ready = vec![];
+        let mut records = vec![];
+        for g in groups.iter_mut() {
+            if !g.node.has_ready() {
+                continue;
+            }
+            let mut rd = g.node.ready();
+            if rd.hs().is_none() && g.leader() {
+                g.transmit(e, rd.take_messages())
+            }
+            if !rd.snapshot().is_empty() {
+                g.install(e, rd.snapshot().clone()).await
+            }
+            if !rd.entries().is_empty() || rd.hs().is_some() {
+                g.seq += 1;
+                records.push((
+                    g.id,
+                    Record {
+                        seq: g.seq,
+                        hs: rd.hs().cloned(),
+                        entries: rd.entries().clone(),
+                        snap: None,
+                        bootstrap: None,
+                    },
+                ));
+            }
+            ready.push((g, rd));
+        }
+        if ready.is_empty() {
+            break;
+        }
+        persist(&e.disk, records).await;
+        for (g, rd) in ready {
+            g.advance(e, rd).await
+        }
+    }
+    for g in groups {
+        g.checkpoint(e)
+    }
+}
+
+async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input)>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(50));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let mut batch = vec![];
+        tokio::select! {
+            _ = interval.tick() => for g in &mut groups { g.tick(&e) },
+            msg = rx.recv() => {
+                let Some(m) = msg else { return };
+                batch.push(m);
+            }
+        }
+        while batch.len() < 256 {
+            if let Ok(m) = rx.try_recv() {
+                batch.push(m)
+            } else {
+                break;
+            }
+        }
+        let mut revokes: HashMap<usize, (Vec<i64>, Vec<Response>)> = HashMap::new();
+        for (i, msg) in batch {
+            let slot = i / e.workers.len();
+            let g = &mut groups[slot];
+            match msg {
+                Input::SnapshotSent(to, status) => g.node.report_snapshot(to, status),
+                Input::Raft(m) => {
+                    g.step(&e, m);
+                }
+                Input::Call(c, tx) if g.leader() && !c.revoke.is_empty() => {
+                    let (ids, waiters) = revokes.entry(slot).or_default();
+                    ids.extend(c.revoke);
+                    waiters.push(tx)
+                }
+                Input::Call(c, tx) => g.request(&e, c, tx),
+            }
+        }
+        for (slot, (revoke, waiters)) in revokes {
+            let (tx, rx) = oneshot::channel();
+            groups[slot].request(
+                &e,
+                Command {
+                    revoke,
+                    ..Default::default()
+                },
+                tx,
+            );
+            tokio::spawn(async move {
+                if let Ok(r) = rx.await {
+                    for tx in waiters {
+                        let _ = tx.send(r.clone());
+                    }
+                }
+            });
+        }
+        flush(&e, &mut groups).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_workers_share_a_sync() {
+        let dir = std::env::temp_dir().join(format!("group-{}", std::process::id()));
+        let mut wal = Wal::open(&dir, |_, _, _| unreachable!()).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut waiters = vec![];
+        for ids in [[0, 2], [1, 3]] {
+            let (done, wait) = oneshot::channel();
+            let records = ids
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        Record {
+                            seq: 1,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            tx.send(Write::Batch(Disk { records, done })).unwrap();
+            waiters.push(wait);
+        }
+        drop(tx);
+        std::thread::scope(|scope| {
+            scope.spawn(|| batcher(&mut wal, HashMap::new(), rx));
+        });
+        for waiter in waiters {
+            waiter.blocking_recv().unwrap();
+        }
+        assert_eq!(wal.syncs, 1);
+        drop(wal);
+        let mut replayed = vec![];
+        Wal::open(&dir, |_, id, b| {
+            replayed.push(id);
+            Ok(Record::decode(b)?.seq)
+        })
+        .unwrap();
+        assert_eq!(replayed, [0, 2, 1, 3]);
+        fs::remove_dir_all(dir).unwrap()
+    }
+
+    #[test]
+    fn lease_requires_recent_majority_and_applied_commit() {
+        let now = Instant::now();
+        let mut ack = HashMap::from([(1, now)]);
+        assert_eq!(quorum_time(&ack, 3), None);
+        let old = now - Duration::from_secs(1);
+        ack.insert(2, old);
+        ack.insert(3, now);
+        assert_eq!(quorum_time(&ack, 3), Some(now));
+        assert_eq!(quorum_time(&ack, 4), Some(old));
+        let mut s = Shard::new(10);
+        s.lease_until = Some(now + Duration::from_millis(450));
+        s.lead_commit_index = 4;
+        assert!(!s.has_valid_lease());
+        s.applied = 4;
+        assert!(s.has_valid_lease());
+        s.lease_until = Some(old);
+        assert!(!s.has_valid_lease());
+        s.lease_until = None;
+        assert!(!s.has_valid_lease());
+    }
+
+    #[test]
+    fn async_snapshot_and_restart() {
+        let dir = std::env::temp_dir().join(format!("snapshot-{}", std::process::id()));
+        for restart in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(snapshot_round(&dir, restart));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn snapshot_round(dir: &std::path::Path, restart: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let cfg = Config {
+            id: 1,
+            dir: dir.into(),
+            peers: std::collections::BTreeMap::from([(1, addr)]),
+            clients: Default::default(),
+            shards: 1,
+            retain: 2,
+            quota: 64,
+            join: false,
+            client_tls: Default::default(),
+            peer_tls: Default::default(),
+        };
+        let e = Engine::start(Arc::new(cfg), listener).await;
+        timeout(Duration::from_secs(10), async {
+            while !e.states[0].read().unwrap().has_valid_lease() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let key = b"/keyspaces/tidb/1/test".to_vec();
+        if !restart {
+            let id = e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap().id;
+            let put = RequestOp {
+                request_put: Some(PutRequest {
+                    key: key.clone(),
+                    lease: id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            e.execute(put.clone()).await.unwrap();
+            let mut replies = vec![];
+            for _ in 0..5000 {
+                let (tx, rx) = oneshot::channel();
+                e.send(
+                    0,
+                    Input::Call(
+                        Command {
+                            op: Some(put.clone()),
+                            ..Default::default()
+                        },
+                        tx,
+                    ),
+                );
+                replies.push(rx);
+            }
+            for rx in replies {
+                rx.await.unwrap().unwrap();
+            }
+            timeout(Duration::from_secs(10), async {
+                while !dir.join("snap/0.snap").exists() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            e.execute(put).await.unwrap();
+        } else {
+            assert_eq!(e.locate(7), Some(0));
+            let read = RequestOp {
+                request_range: Some(RangeRequest {
+                    key,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let data = e.execute(read).await.unwrap();
+            assert_eq!(
+                RangeResponse::decode(data.as_slice()).unwrap().kvs[0].version,
+                5002
+            );
+            e.lease(
+                Command {
+                    revoke: vec![7],
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(e.locate(7), None);
+        }
+    }
+
+    #[test]
+    fn election_forward_and_restart() {
+        let path = std::env::temp_dir().join(format!("multi-{}", std::process::id()));
+        let mut peers = std::collections::BTreeMap::new();
+        for restart in [false, true] {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(check_cluster(&path, &mut peers, restart));
+        }
+        fs::remove_dir_all(path).unwrap()
+    }
+
+    async fn check_cluster(
+        path: &std::path::Path,
+        peers: &mut std::collections::BTreeMap<u64, String>,
+        restart: bool,
+    ) {
+        let mut listeners = vec![];
+        for id in 1..=3 {
+            let l = TcpListener::bind(peers.get(&id).map(String::as_str).unwrap_or("127.0.0.1:0"))
+                .await
+                .unwrap();
+            peers.insert(id, l.local_addr().unwrap().to_string());
+            listeners.push(l)
+        }
+        let mut engines = vec![];
+        for (i, l) in listeners.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            engines.push(
+                Engine::start(
+                    Arc::new(Config {
+                        id,
+                        dir: path.join(id.to_string()),
+                        peers: peers.clone(),
+                        clients: Default::default(),
+                        shards: 1,
+                        retain: 10,
+                        quota: 64,
+                        join: false,
+                        client_tls: Default::default(),
+                        peer_tls: Default::default(),
+                    }),
+                    l,
+                )
+                .await,
+            )
+        }
+        let key = b"test".to_vec();
+        let read = Command {
+            op: Some(RequestOp {
+                request_range: Some(RangeRequest {
+                    key: key.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let leader = timeout(Duration::from_secs(10), async {
+            loop {
+                for (i, e) in engines.iter().enumerate() {
+                    if e.call(0, read.clone(), true).await.is_ok() {
+                        return i;
+                    }
+                }
+                sleep(Duration::from_millis(25)).await
+            }
+        })
+        .await
+        .unwrap();
+        let follower = &engines[(leader + 1) % 3];
+        timeout(Duration::from_secs(5), async {
+            while !engines[leader].states[0].read().unwrap().has_valid_lease() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!follower.states[0].read().unwrap().has_valid_lease());
+        if !restart {
+            let peer_id = engines[leader].cfg.id;
+            let queue = follower.peers.read().unwrap()[&peer_id].packets.clone();
+            let permits = timeout(FORWARD_TIMEOUT, queue.reserve_many(queue.max_capacity()))
+                .await
+                .unwrap()
+                .unwrap();
+            let request = follower.remote(peer_id, 5, 0, vec![]);
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                result = &mut request => panic!("forward returned while queue was full: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(permits);
+            request.await.unwrap();
+
+            let write = RequestOp {
+                request_put: Some(PutRequest {
+                    key,
+                    value: b"persist".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            follower.execute(write).await.unwrap();
+        }
+        let data = follower.call(0, read, false).await.unwrap();
+        let r = RangeResponse::decode(data.as_slice()).unwrap();
+        assert_eq!(r.kvs[0].value, b"persist");
+        assert_eq!(r.header.unwrap().revision, 2);
+
+        if restart {
+            // Hold every queue slot so the request cannot finish before the
+            // disconnect. Node 1 dials node 3, so removing it prevents redial.
+            let queue = engines[2].peers.read().unwrap()[&1].packets.clone();
+            let permits = timeout(FORWARD_TIMEOUT, queue.reserve_many(queue.max_capacity()))
+                .await
+                .unwrap()
+                .unwrap();
+            let call = engines[2].remote(1, 5, 0, vec![]);
+            tokio::pin!(call);
+            tokio::select! {
+                biased;
+                result = &mut call => panic!("unexpected early reply: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            engines[0].peers.write().unwrap().remove(&3);
+            let err = timeout(Duration::from_secs(1), call)
+                .await
+                .expect("queued forward did not wake on disconnect")
+                .unwrap_err();
+            assert_eq!(err, unavailable());
+            drop(permits);
+            let retry = engines[2].remote(1, 5, 0, vec![]);
+            assert_eq!(
+                timeout(Duration::from_secs(1), retry).await.unwrap(),
+                Err(unavailable())
+            );
+        }
+    }
+}

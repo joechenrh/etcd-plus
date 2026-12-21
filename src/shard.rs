@@ -1,0 +1,853 @@
+use crate::pb::*;
+use prost::Message;
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::atomic::{AtomicI64, Ordering},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::mpsc::UnboundedSender;
+pub const ROOT: &[u8] = b"/keyspaces/tidb/";
+pub fn split(k: &[u8]) -> Option<(&str, &[u8])> {
+    let rest = k.strip_prefix(ROOT)?;
+    let i = rest.iter().position(|b| *b == b'/')?;
+    (i > 0).then_some((std::str::from_utf8(&rest[..i]).ok()?, &rest[i + 1..]))
+}
+
+pub type Error = (u8, String);
+pub type Reply = Result<Vec<u8>, Error>;
+pub fn invalid(s: &str) -> Error {
+    (3, format!("etcdserver: {s}"))
+}
+
+pub fn missing() -> Error {
+    (5, "etcdserver: requested lease not found".into())
+}
+
+fn compacted() -> Error {
+    (
+        11,
+        "etcdserver: mvcc: required revision has been compacted".into(),
+    )
+}
+
+fn future() -> Error {
+    (
+        11,
+        "etcdserver: mvcc: required revision is a future revision".into(),
+    )
+}
+
+pub fn header(revision: i64) -> Option<ResponseHeader> {
+    Some(ResponseHeader {
+        revision,
+        ..Default::default()
+    })
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+pub struct Lease {
+    pub ttl: i64,
+    pub deadline: AtomicI64,
+}
+
+impl Lease {
+    pub fn new(ttl: i64) -> Self {
+        Self {
+            ttl,
+            deadline: AtomicI64::new(now() + ttl * 1000),
+        }
+    }
+
+    pub fn renew(&self) {
+        self.deadline
+            .fetch_max(now() + self.ttl * 1000, Ordering::Relaxed);
+    }
+
+    pub fn remaining(&self) -> i64 {
+        (self.deadline.load(Ordering::Relaxed) - now() + 999).max(0) / 1000
+    }
+}
+
+#[derive(Clone, Message)]
+pub struct Command {
+    #[prost(message, optional, tag = "1")]
+    pub op: Option<RequestOp>,
+    #[prost(int64, tag = "2")]
+    pub compact: i64,
+    #[prost(message, repeated, tag = "3")]
+    pub grants: Vec<LeaseGrantRequest>,
+    #[prost(int64, repeated, tag = "4")]
+    pub revoke: Vec<i64>,
+    #[prost(message, optional, tag = "5")]
+    pub lookup: Option<LeaseTimeToLiveRequest>,
+    #[prost(bool, tag = "6")]
+    pub renew: bool,
+    #[prost(bool, tag = "7")]
+    pub export: bool,
+    #[prost(message, optional, tag = "8")]
+    pub change: Option<raft::eraftpb::ConfChange>,
+}
+
+impl RequestOp {
+    pub fn visit(&self, f: &mut impl FnMut(&[u8], Option<i64>)) {
+        if let Some(r) = &self.request_range {
+            f(&r.key, None)
+        }
+        if let Some(p) = &self.request_put {
+            f(&p.key, Some(p.lease))
+        }
+        if let Some(d) = &self.request_delete_range {
+            f(&d.key, Some(0))
+        }
+        if let Some(t) = &self.request_txn {
+            for c in &t.compare {
+                f(&c.key, None)
+            }
+            for op in t.success.iter().chain(&t.failure) {
+                op.visit(f)
+            }
+        }
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.request_range.is_some()
+            || self
+                .request_txn
+                .as_ref()
+                .is_some_and(|t| t.success.iter().chain(&t.failure).all(Self::read_only))
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Image {
+    #[prost(int64, tag = "1")]
+    rev: i64,
+    #[prost(int64, tag = "2")]
+    floor: i64,
+    #[prost(message, repeated, tag = "3")]
+    events: Vec<Event>,
+    #[prost(message, repeated, tag = "4")]
+    leases: Vec<LeaseGrantRequest>,
+    #[prost(map = "string,int64", tag = "5")]
+    floors: HashMap<String, i64>,
+    #[prost(message, optional, tag = "6")]
+    pub membership: Option<Membership>,
+}
+
+#[derive(Default)]
+struct History {
+    suffix: Vec<u8>,
+    versions: Vec<Version>,
+}
+
+struct Version {
+    order: usize,
+    event: Event,
+}
+
+impl std::ops::Deref for Version {
+    type Target = Event;
+    fn deref(&self) -> &Event {
+        &self.event
+    }
+}
+
+impl History {
+    fn get(&self, r: i64) -> Option<&KeyValue> {
+        let n = self
+            .versions
+            .partition_point(|e| e.kv.as_ref().unwrap().mod_revision <= r);
+        self.versions[..n]
+            .last()
+            .filter(|e| e.kind == 0)?
+            .kv
+            .as_ref()
+    }
+
+    fn prune(&mut self, r: i64) {
+        let n = self
+            .versions
+            .partition_point(|e| e.kv.as_ref().unwrap().mod_revision < r);
+        self.versions.drain(..n.saturating_sub(1));
+    }
+}
+
+#[derive(Default)]
+struct KsBucket {
+    keys: Vec<History>,
+    floor: i64,
+    revisions: VecDeque<i64>,
+}
+
+fn matches(k: &[u8], start: &[u8], end: &[u8]) -> bool {
+    if end.is_empty() {
+        k == start
+    } else {
+        k >= start && (end == [0] || k < end)
+    }
+}
+
+pub type Sink = UnboundedSender<WatchResponse>;
+struct Watch {
+    req: WatchCreateRequest,
+    tx: Sink,
+}
+
+#[derive(Default)]
+struct WatchHub {
+    prefixes: HashMap<Vec<u8>, Vec<Watch>>,
+    lengths: std::collections::BTreeSet<usize>,
+}
+
+fn index(req: &WatchCreateRequest) -> Vec<u8> {
+    let mut p = req.key.clone();
+    if !req.range_end.is_empty() {
+        while p.last() == Some(&255) {
+            p.pop();
+        }
+        if let Some(x) = p.last_mut() {
+            *x += 1
+        }
+        if p != req.range_end {
+            return vec![];
+        }
+    }
+    req.key.clone()
+}
+
+impl Watch {
+    fn send(&self, r: i64, events: &[Event]) {
+        if r < self.req.start_revision {
+            return;
+        }
+        let events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                !self.req.filters.contains(&e.kind)
+                    && matches(
+                        &e.kv.as_ref().unwrap().key,
+                        &self.req.key,
+                        &self.req.range_end,
+                    )
+            })
+            .map(|e| {
+                let mut e = e.clone();
+                if !self.req.prev_kv {
+                    e.prev_kv = None
+                }
+                e
+            })
+            .collect();
+        if !events.is_empty() {
+            let _ = self.tx.send(WatchResponse {
+                watch_id: self.req.watch_id,
+                header: header(r),
+                events,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Shard {
+    pub lease_until: Option<Instant>,
+    pub applied: u64,
+    pub lead_commit_index: u64,
+    pub rev: i64,
+    floor: i64,
+    retain: usize,
+    buckets: HashMap<String, KsBucket>,
+    other: BTreeMap<Vec<u8>, History>,
+    pub leases: HashMap<i64, Lease>,
+    hub: WatchHub,
+    changes: Vec<Event>,
+}
+
+impl Shard {
+    pub fn new(retain: usize) -> Self {
+        Self {
+            rev: 1,
+            retain,
+            ..Default::default()
+        }
+    }
+
+    fn history(&mut self, k: &[u8]) -> &mut History {
+        if let Some((ks, s)) = split(k) {
+            let v = &mut self.buckets.entry(ks.into()).or_default().keys;
+            let i = v
+                .binary_search_by(|h| h.suffix.as_slice().cmp(s))
+                .unwrap_or_else(|i| {
+                    v.insert(
+                        i,
+                        History {
+                            suffix: s.into(),
+                            ..Default::default()
+                        },
+                    );
+                    i
+                });
+            &mut v[i]
+        } else {
+            self.other.entry(k.into()).or_default()
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &History> {
+        self.other
+            .values()
+            .chain(self.buckets.values().flat_map(|b| &b.keys))
+    }
+
+    fn select(&self, k: &[u8], end: &[u8], r: i64) -> Vec<KeyValue> {
+        if let Some((ks, s)) = split(k).filter(|_| !crate::multiraft::spans_multiple_shards(k, end))
+        {
+            let Some(b) = self.buckets.get(ks) else {
+                return vec![];
+            };
+            let start = b.keys.partition_point(|h| h.suffix.as_slice() < s);
+            return b.keys[start..]
+                .iter()
+                .take_while(|h| {
+                    if end.is_empty() {
+                        h.suffix == s
+                    } else {
+                        h.versions
+                            .first()
+                            .is_none_or(|e| matches(&e.kv.as_ref().unwrap().key, k, end))
+                    }
+                })
+                .filter_map(|h| h.get(r).cloned())
+                .collect();
+        }
+        if end.is_empty() {
+            return self
+                .other
+                .get(k)
+                .and_then(|h| h.get(r))
+                .cloned()
+                .into_iter()
+                .collect();
+        }
+        let mut v: Vec<_> = self
+            .all()
+            .filter_map(|h| h.get(r))
+            .filter(|x| matches(&x.key, k, end))
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| a.key.cmp(&b.key));
+        v
+    }
+
+    fn floor(&self, k: &[u8]) -> i64 {
+        split(k)
+            .and_then(|(id, _)| self.buckets.get(id))
+            .map_or(self.floor, |b| b.floor.max(self.floor))
+    }
+
+    fn range(&self, q: &RangeRequest) -> Result<RangeResponse, Error> {
+        if q.revision > self.rev {
+            return Err(future());
+        }
+        if q.revision > 0 && q.revision < self.floor(&q.key) {
+            return Err(compacted());
+        }
+        let mut kvs = self.select(
+            &q.key,
+            &q.range_end,
+            if q.revision > 0 { q.revision } else { i64::MAX },
+        );
+        let count = kvs.len() as i64;
+        kvs.retain(|x| {
+            x.mod_revision >= q.min_mod_revision
+                && (q.max_mod_revision == 0 || x.mod_revision <= q.max_mod_revision)
+                && x.create_revision >= q.min_create_revision
+                && (q.max_create_revision == 0 || x.create_revision <= q.max_create_revision)
+        });
+        let more = !q.count_only && q.limit > 0 && q.limit < (kvs.len() as i64);
+        if q.count_only {
+            kvs.clear()
+        } else {
+            if q.sort_order != 0 || q.sort_target != 0 {
+                kvs.sort_by(|a, b| {
+                    let o = match q.sort_target {
+                        1 => a.version.cmp(&b.version),
+                        2 => a.create_revision.cmp(&b.create_revision),
+                        3 => a.mod_revision.cmp(&b.mod_revision),
+                        4 => a.value.cmp(&b.value),
+                        _ => a.key.cmp(&b.key),
+                    };
+                    if q.sort_order == 2 {
+                        o.reverse()
+                    } else {
+                        o
+                    }
+                })
+            }
+            if more {
+                kvs.truncate(q.limit as usize)
+            }
+            if q.keys_only {
+                for x in &mut kvs {
+                    x.value.clear()
+                }
+            }
+        }
+        Ok(RangeResponse {
+            header: header(self.rev + i64::from(!self.changes.is_empty())),
+            kvs,
+            count,
+            more,
+        })
+    }
+
+    fn compare(&self, c: &Compare) -> bool {
+        let mut v = self.select(&c.key, &c.range_end, i64::MAX);
+        if v.is_empty() {
+            if c.target == 3 {
+                return false;
+            }
+            v.push(KeyValue::default())
+        }
+        v.iter().all(|x| {
+            let o = match c.target {
+                0 => x.version.cmp(&c.version),
+                1 => x.create_revision.cmp(&c.create_revision),
+                2 => x.mod_revision.cmp(&c.mod_revision),
+                3 => x.value.cmp(&c.value),
+                4 => x.lease.cmp(&c.lease),
+                _ => return false,
+            };
+            match c.result {
+                0 => o.is_eq(),
+                1 => o.is_gt(),
+                2 => o.is_lt(),
+                3 => o.is_ne(),
+                _ => false,
+            }
+        })
+    }
+
+    fn change(&mut self, kv: KeyValue, prev_kv: Option<KeyValue>, kind: i32) {
+        let key = kv.key.clone();
+        let e = Event {
+            kind,
+            kv: Some(kv),
+            prev_kv,
+        };
+        let order = self.changes.len();
+        self.history(&key).versions.push(Version {
+            order,
+            event: e.clone(),
+        });
+        self.changes.push(e)
+    }
+
+    fn delete(&mut self, x: KeyValue) {
+        self.change(
+            KeyValue {
+                key: x.key.clone(),
+                mod_revision: self.rev + 1,
+                ..Default::default()
+            },
+            Some(x),
+            1,
+        )
+    }
+
+    fn op(&mut self, op: &RequestOp) -> Result<ResponseOp, Error> {
+        let mut out = ResponseOp::default();
+        if let Some(q) = &op.request_range {
+            out.response_range = Some(self.range(q)?)
+        } else if let Some(p) = &op.request_put {
+            let prev = self.select(&p.key, &[], i64::MAX).pop();
+            if (p.ignore_value || p.ignore_lease) && prev.is_none() {
+                return Err((3, "etcdserver: key not found".into()));
+            }
+            let mut x = prev.clone().unwrap_or_else(|| KeyValue {
+                key: p.key.clone(),
+                create_revision: self.rev + 1,
+                ..Default::default()
+            });
+            x.version += 1;
+            x.mod_revision = self.rev + 1;
+            if !p.ignore_value {
+                x.value = p.value.clone()
+            }
+            if !p.ignore_lease {
+                x.lease = p.lease
+            }
+            if x.lease != 0 && !self.leases.contains_key(&x.lease) {
+                return Err(missing());
+            }
+            self.change(x, prev.clone(), 0);
+            out.response_put = Some(PutResponse {
+                header: header(self.rev + 1),
+                prev_kv: prev.filter(|_| p.prev_kv),
+            })
+        } else if let Some(d) = &op.request_delete_range {
+            let mut prev = self.select(&d.key, &d.range_end, i64::MAX);
+            let deleted = prev.len() as i64;
+            for x in &prev {
+                self.delete(x.clone())
+            }
+            if !d.prev_kv {
+                prev.clear()
+            }
+            out.response_delete_range = Some(DeleteRangeResponse {
+                header: header(self.rev + i64::from(!self.changes.is_empty())),
+                deleted,
+                prev_kvs: prev,
+            })
+        } else if let Some(t) = &op.request_txn {
+            let succeeded = t.compare.iter().all(|c| self.compare(c));
+            let ops = if succeeded { &t.success } else { &t.failure };
+            let responses = ops.iter().map(|o| self.op(o)).collect::<Result<_, _>>()?;
+            out.response_txn = Some(TxnResponse {
+                header: header(self.rev + i64::from(!self.changes.is_empty())),
+                succeeded,
+                responses,
+            })
+        } else {
+            return Err(invalid("invalid request"));
+        }
+        Ok(out)
+    }
+
+    pub fn has_valid_lease(&self) -> bool {
+        self.applied >= self.lead_commit_index
+            && self.lease_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn read_op(&self, op: &RequestOp) -> Result<ResponseOp, Error> {
+        let mut out = ResponseOp::default();
+        if let Some(q) = &op.request_range {
+            out.response_range = Some(self.range(q)?)
+        } else if let Some(t) = &op.request_txn {
+            let succeeded = t.compare.iter().all(|c| self.compare(c));
+            let ops = if succeeded { &t.success } else { &t.failure };
+            let responses = ops
+                .iter()
+                .map(|o| self.read_op(o))
+                .collect::<Result<_, _>>()?;
+            out.response_txn = Some(TxnResponse {
+                header: header(self.rev),
+                succeeded,
+                responses,
+            })
+        } else {
+            return Err(invalid("invalid read"));
+        }
+        Ok(out)
+    }
+
+    pub fn read(&self, c: &Command) -> Reply {
+        if c.export {
+            let mut data = self.rev.to_be_bytes().to_vec();
+            self.capture().image().encode(&mut data).unwrap();
+            return Ok(data);
+        }
+        if let Some(q) = &c.lookup {
+            let l = self.leases.get(&q.id).ok_or_else(missing)?;
+            if c.renew {
+                l.renew()
+            }
+            let mut res = LeaseTimeToLiveResponse {
+                header: header(self.rev),
+                id: q.id,
+                ttl: l.remaining(),
+                granted_ttl: l.ttl,
+                ..Default::default()
+            };
+            if q.keys {
+                res.keys = self
+                    .all()
+                    .filter_map(|h| h.get(self.rev))
+                    .filter(|x| x.lease == q.id)
+                    .map(|x| x.key.clone())
+                    .collect()
+            }
+            return Ok(res.encode_to_vec());
+        }
+        let out = self.read_op(c.op.as_ref().unwrap())?;
+        Ok(if let Some(r) = out.response_range {
+            r.encode_to_vec()
+        } else {
+            out.response_txn.unwrap().encode_to_vec()
+        })
+    }
+
+    pub fn apply(&mut self, c: &Command) -> Reply {
+        if c.compact != 0 {
+            if c.compact <= self.floor {
+                return Err(compacted());
+            }
+            if c.compact > self.rev {
+                return Err(future());
+            }
+            self.floor = c.compact;
+            for h in self
+                .other
+                .values_mut()
+                .chain(self.buckets.values_mut().flat_map(|b| &mut b.keys))
+            {
+                h.prune(self.floor)
+            }
+            return Ok(CompactionResponse {
+                header: header(self.rev),
+            }
+            .encode_to_vec());
+        }
+        let mut added = vec![];
+        for g in &c.grants {
+            self.leases.entry(g.id).or_insert_with(|| {
+                added.push(g.id);
+                Lease::new(g.ttl)
+            });
+        }
+        let result = if let Some(op) = &c.op {
+            match self.op(op) {
+                Ok(o) => {
+                    if let Some(r) = o.response_range {
+                        r.encode_to_vec()
+                    } else if let Some(r) = o.response_put {
+                        r.encode_to_vec()
+                    } else if let Some(r) = o.response_delete_range {
+                        r.encode_to_vec()
+                    } else {
+                        o.response_txn.unwrap().encode_to_vec()
+                    }
+                }
+                Err(e) => {
+                    while let Some(x) = self.changes.pop() {
+                        self.history(&x.kv.unwrap().key).versions.pop();
+                    }
+                    for id in added {
+                        self.leases.remove(&id);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            for id in &c.revoke {
+                self.leases.remove(id);
+            }
+            let mut keys: Vec<_> = self
+                .all()
+                .filter_map(|h| h.get(self.rev))
+                .filter(|x| c.revoke.contains(&x.lease))
+                .cloned()
+                .collect();
+            keys.sort_by(|a, b| a.key.cmp(&b.key));
+            for x in keys {
+                self.delete(x)
+            }
+            LeaseRevokeResponse {
+                header: header(self.rev + i64::from(!self.changes.is_empty())),
+            }
+            .encode_to_vec()
+        };
+        for id in added {
+            if !self
+                .changes
+                .iter()
+                .any(|e| e.kv.as_ref().unwrap().lease == id)
+            {
+                self.leases.remove(&id);
+            }
+        }
+        if !self.changes.is_empty() {
+            self.rev += 1;
+            let mut touched = std::collections::HashSet::new();
+            for e in &self.changes {
+                let k = &e.kv.as_ref().unwrap().key;
+                if self.retain > 0 {
+                    if let Some((ks, _)) = split(k) {
+                        let b = self.buckets.get_mut(ks).unwrap();
+                        if b.revisions.back() != Some(&self.rev) {
+                            b.revisions.push_back(self.rev);
+                            if b.revisions.len() > self.retain {
+                                b.floor = b.revisions.pop_front().unwrap();
+                                for h in &mut b.keys {
+                                    h.prune(b.floor)
+                                }
+                            }
+                        }
+                    }
+                }
+                for &i in self.hub.lengths.range(..=k.len()) {
+                    if let Some((p, _)) = self.hub.prefixes.get_key_value(&k[..i]) {
+                        touched.insert(p.clone());
+                    }
+                }
+            }
+            for p in touched {
+                for w in &self.hub.prefixes[&p] {
+                    w.send(self.rev, &self.changes)
+                }
+            }
+            self.changes.clear()
+        }
+        Ok(result)
+    }
+
+    fn events(&self, start: i64) -> Vec<Event> {
+        let mut v: Vec<_> = self
+            .all()
+            .flat_map(|h| &h.versions)
+            .filter(|e| e.kv.as_ref().unwrap().mod_revision >= start)
+            .collect();
+        v.sort_by_key(|e| (e.kv.as_ref().unwrap().mod_revision, e.order));
+        v.into_iter().map(|v| v.event.clone()).collect()
+    }
+
+    pub fn watch(&mut self, req: WatchCreateRequest, tx: Sink, first: bool, cross: bool) {
+        let mut res = WatchResponse {
+            header: header(self.rev),
+            watch_id: req.watch_id,
+            created: true,
+            ..Default::default()
+        };
+        if first {
+            let _ = tx.send(res.clone());
+        }
+        let floor = self.floor(&req.key);
+        if req.start_revision != 0 && (cross || req.start_revision <= floor) {
+            res.created = false;
+            res.canceled = true;
+            res.compact_revision = floor.max(1);
+            let _ = tx.send(res);
+            return;
+        }
+        let p = index(&req);
+        let w = Watch { req, tx };
+        if w.req.start_revision > 0 {
+            let events = self.events(w.req.start_revision);
+            for batch in events.chunk_by(|a, b| {
+                a.kv.as_ref().unwrap().mod_revision == b.kv.as_ref().unwrap().mod_revision
+            }) {
+                w.send(batch[0].kv.as_ref().unwrap().mod_revision, batch)
+            }
+        }
+        self.hub.lengths.insert(p.len());
+        self.hub.prefixes.entry(p).or_default().push(w)
+    }
+
+    pub fn cancel(&mut self, tx: &Sink, id: i64) {
+        self.hub.prefixes.retain(|_, v| {
+            v.retain(|w| !w.tx.same_channel(tx) || (id >= 0 && w.req.watch_id != id));
+            !v.is_empty()
+        });
+        self.hub.lengths = self.hub.prefixes.keys().map(Vec::len).collect()
+    }
+
+    pub fn capture(&self) -> Captured {
+        Captured {
+            events: self
+                .all()
+                .flat_map(|h| &h.versions)
+                .map(|v| (v.order, v.event.clone()))
+                .collect(),
+            image: Image {
+                membership: None,
+                rev: self.rev,
+                floor: self.floor,
+                events: vec![],
+                leases: self
+                    .leases
+                    .iter()
+                    .map(|(&id, l)| LeaseGrantRequest { id, ttl: l.ttl })
+                    .collect(),
+                floors: self
+                    .buckets
+                    .iter()
+                    .map(|(k, b)| (k.clone(), b.floor))
+                    .collect(),
+            },
+        }
+    }
+
+    pub fn restore(&mut self, img: Image) {
+        let mut s = Self::new(self.retain);
+        s.rev = img.rev;
+        s.floor = img.floor;
+        for (k, r) in img.floors {
+            s.buckets.entry(k).or_default().floor = r
+        }
+        for (order, e) in img.events.into_iter().enumerate() {
+            let x = e.kv.as_ref().unwrap();
+            let k = &x.key;
+            if let Some((ks, _)) = split(k) {
+                let b = s.buckets.entry(ks.into()).or_default();
+                if x.mod_revision > b.floor && b.revisions.back() != Some(&x.mod_revision) {
+                    b.revisions.push_back(x.mod_revision)
+                }
+            }
+            s.history(k).versions.push(Version { order, event: e })
+        }
+        for l in img.leases {
+            s.leases.insert(l.id, Lease::new(l.ttl));
+        }
+        for w in std::mem::take(&mut self.hub.prefixes)
+            .into_values()
+            .flatten()
+        {
+            let mut req = w.req;
+            req.start_revision = req.start_revision.max(self.rev + 1);
+            s.watch(req, w.tx, false, false)
+        }
+        *self = s
+    }
+}
+
+pub struct Captured {
+    events: Vec<(usize, Event)>,
+    image: Image,
+}
+
+impl Captured {
+    pub fn image(mut self) -> Image {
+        self.events
+            .sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
+        self.image.events = self.events.into_iter().map(|(_, e)| e).collect();
+        self.image
+    }
+}
+
+#[test]
+fn rollback_and_snapshot() {
+    let mut s = Shard::new(3);
+    let put = |lease| RequestOp {
+        request_put: Some(PutRequest {
+            key: b"/keyspaces/tidb/2/x".to_vec(),
+            lease,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut c = Command {
+        op: Some(RequestOp {
+            request_txn: Some(TxnRequest {
+                success: vec![put(0), put(3)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(s.apply(&c).is_err());
+    assert_eq!(s.rev, 1);
+    assert!(s.events(0).is_empty());
+    c.op = Some(put(0));
+    s.apply(&c).unwrap();
+    let img = s.capture().image();
+    s.restore(Image::decode(img.encode_to_vec().as_slice()).unwrap());
+    assert_eq!(s.capture().image(), img)
+}
