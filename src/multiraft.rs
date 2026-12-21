@@ -150,7 +150,10 @@ enum Input {
     Call(Command, Response),
 }
 
+const TICK: Duration = Duration::from_millis(50);
+const ELECTION_TICKS: usize = 20;
 struct Group {
+    startup_quiet_until: Option<Instant>,
     id: u32,
     node: RawNode<MemStorage>,
     state: Arc<RwLock<Shard>>,
@@ -486,7 +489,8 @@ impl Engine {
         std::thread::spawn(move || batcher(&mut wal, checkpoints, rx));
         let mut bootstrap = vec![];
         for (i, store) in stores.into_iter().enumerate() {
-            if seq[i] == 0 && store.first_index().unwrap() == 1 {
+            let recovered = seq[i] != 0 || store.first_index().unwrap() != 1;
+            if !recovered {
                 seq[i] = 1;
                 bootstrap.push((
                     i as u32,
@@ -510,7 +514,7 @@ impl Engine {
                 applied,
                 check_quorum: true,
                 pre_vote: true,
-                election_tick: 20,
+                election_tick: ELECTION_TICKS,
                 heartbeat_tick: 2,
                 max_size_per_msg: 4 << 20,
                 ..Default::default()
@@ -522,6 +526,8 @@ impl Engine {
             )
             .unwrap();
             groups[i % count].push(Group {
+                startup_quiet_until: (!cfg.join && recovered)
+                    .then(|| Instant::now() + TICK * ELECTION_TICKS as u32),
                 id: i as u32,
                 node,
                 state: states[i].clone(),
@@ -605,7 +611,7 @@ impl Engine {
         if self.cfg.quota > 0 {
             if let Some(op) = &c.op {
                 let mut keys = std::collections::BTreeSet::new();
-                op.visit(&mut |k, mutation| {
+                op.visit(&mut |k, _, mutation| {
                     if mutation.is_some() {
                         if let Some((ks, _)) = split(k) {
                             keys.insert(ks.to_owned());
@@ -775,7 +781,9 @@ impl Engine {
         let mut shard = None;
         let mut invalid_key = false;
         let mut leases = vec![];
-        op.visit(&mut |k, l| {
+        let mut cross = false;
+        op.visit(&mut |k, end, l| {
+            cross |= spans_multiple_shards(k, end);
             let i = shard_for_key(k, self.cfg.shards);
             if k.is_empty() || shard.replace(i).is_some_and(|x| x != i) {
                 invalid_key = true
@@ -784,14 +792,21 @@ impl Engine {
                 leases.push(id)
             }
         });
+        if cross {
+            return Err(invalid("cross-shard range/delete is unsupported"));
+        }
         if invalid_key {
             return Err(invalid("empty key or cross-shard transaction"));
         }
         let i = shard.unwrap_or(0);
+        let serializable = op.request_range.as_ref().is_some_and(|q| q.serializable);
         let mut c = Command {
             op: Some(op),
             ..Default::default()
         };
+        if serializable {
+            return self.states[i].read().unwrap().read(&c);
+        }
         for id in leases {
             if self.states[i].read().unwrap().leases.contains_key(&id) {
                 continue;
@@ -1113,6 +1128,10 @@ impl Group {
         use MessageType::*;
         let from = m.from;
         let kind = m.get_msg_type();
+        // A restarted voter may still be part of the old leader's read quorum.
+        if self.quiet() && matches!(kind, MsgRequestVote | MsgRequestPreVote | MsgTimeoutNow) {
+            return;
+        }
         let was_leader = self.leader();
         if was_leader && m.term > self.node.raft.term {
             self.invalidate()
@@ -1195,6 +1214,9 @@ impl Group {
         self.pending.insert(key, (Instant::now(), c, tx));
     }
 
+    fn quiet(&self) -> bool {
+        self.startup_quiet_until.is_some_and(|t| Instant::now() < t)
+    }
     fn tick(&mut self, e: &Engine) {
         if self.id == 0 {
             e.grants.lock().unwrap().retain(|_, grant| {
@@ -1209,7 +1231,9 @@ impl Group {
             })
         }
         let was_leader = self.leader();
-        self.node.tick();
+        if !self.quiet() {
+            self.node.tick();
+        }
         self.update_leader(e);
         self.pending
             .retain(|_, (t, _, _)| t.elapsed() < Duration::from_secs(4));
@@ -1321,7 +1345,12 @@ impl Group {
             let c = Command::decode(ent.data.as_slice()).unwrap();
             let mut state = self.state.write().unwrap();
             let mut dispatches = vec![];
-            let r = state.apply(&c, &mut dispatches);
+            let pending = self.pending.remove(&ent.context);
+            let r = state.apply(
+                &c,
+                pending.as_ref().is_some_and(|(_, _, tx)| !tx.is_closed()),
+                &mut dispatches,
+            );
             if !c.grants.is_empty() || !c.revoke.is_empty() {
                 let mut g = e.grants.lock().unwrap();
                 let mut bound = e.bound.write().unwrap();
@@ -1343,7 +1372,7 @@ impl Group {
             for dispatch in dispatches {
                 dispatch.send();
             }
-            if let Some((_, _, tx)) = self.pending.remove(&ent.context) {
+            if let Some((_, _, tx)) = pending {
                 let _ = tx.send(r);
             }
         }
@@ -1520,7 +1549,7 @@ async fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
 }
 
 async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input)>) {
-    let mut interval = tokio::time::interval(Duration::from_millis(50));
+    let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let mut batch = vec![];
@@ -1599,6 +1628,42 @@ mod tests {
         let mut out = vec![];
         writer(&mut out, &mut raft_rx, &mut rpc_rx).await.unwrap();
         assert_eq!(out, b"abcd");
+    }
+
+    async fn check_range_routing(follower: &Engine) {
+        let mut range = RangeRequest {
+            key: ROOT.into(),
+            range_end: b"/keyspaces/tidb0".into(),
+            serializable: true,
+            ..Default::default()
+        };
+        let error = invalid("cross-shard range/delete is unsupported");
+        let delete = RequestOp {
+            request_delete_range: Some(DeleteRangeRequest {
+                key: range.key.clone(),
+                range_end: range.range_end.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(follower.execute(delete).await, Err(error.clone()));
+        let read = |q| RequestOp {
+            request_range: Some(q),
+            ..Default::default()
+        };
+        assert_eq!(follower.execute(read(range.clone())).await, Err(error));
+        range.key = b"test".into();
+        range.range_end.clear();
+        // All forwarding permits are held, so a local read must finish on its first poll.
+        tokio::select! {
+            biased;
+            result = follower.execute(read(range)) => {
+                let data = result.unwrap();
+                let response = RangeResponse::decode(data.as_slice()).unwrap();
+                assert_eq!(response.header.unwrap().revision, 1);
+            },
+            _ = std::future::ready(()) => panic!("serializable read waited for the leader"),
+        }
     }
 
     #[test]
@@ -1693,6 +1758,7 @@ mod tests {
             client_tls: Default::default(),
             peer_tls: Default::default(),
         };
+        let start = Instant::now();
         let e = Engine::start(Arc::new(cfg), listener).await;
         timeout(Duration::from_secs(10), async {
             while !e.states[0].read().unwrap().has_valid_lease() {
@@ -1701,6 +1767,9 @@ mod tests {
         })
         .await
         .unwrap();
+        if restart {
+            assert!(start.elapsed() >= TICK * ELECTION_TICKS as u32);
+        }
         let key = b"/keyspaces/tidb/1/test".to_vec();
         if !restart {
             let id = e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap().id;
@@ -1873,6 +1942,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            check_range_routing(follower).await;
             let request = follower.remote(peer_id, 5, 0, vec![]);
             tokio::pin!(request);
             tokio::select! {

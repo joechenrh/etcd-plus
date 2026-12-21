@@ -113,19 +113,19 @@ pub struct Command {
 }
 
 impl RequestOp {
-    pub fn visit(&self, f: &mut impl FnMut(&[u8], Option<i64>)) {
+    pub fn visit(&self, f: &mut impl FnMut(&[u8], &[u8], Option<i64>)) {
         if let Some(r) = &self.request_range {
-            f(&r.key, None)
+            f(&r.key, &r.range_end, None)
         }
         if let Some(p) = &self.request_put {
-            f(&p.key, Some(p.lease))
+            f(&p.key, &[], Some(p.lease))
         }
         if let Some(d) = &self.request_delete_range {
-            f(&d.key, Some(0))
+            f(&d.key, &d.range_end, Some(0))
         }
         if let Some(t) = &self.request_txn {
             for c in &t.compare {
-                f(&c.key, None)
+                f(&c.key, &c.range_end, None)
             }
             for op in t.success.iter().chain(&t.failure) {
                 op.visit(f)
@@ -441,13 +441,17 @@ impl Shard {
             .map_or(self.floor, |b| b.floor.max(self.floor))
     }
 
-    fn range(&self, q: &RangeRequest) -> Result<RangeResponse, Error> {
+    fn validate_revision(&self, q: &RangeRequest) -> Result<(), Error> {
         if q.revision > self.rev {
             return Err(future());
         }
         if q.revision > 0 && q.revision < self.floor(&q.key) {
             return Err(compacted());
         }
+        Ok(())
+    }
+    fn range(&self, q: &RangeRequest) -> Result<RangeResponse, Error> {
+        self.validate_revision(q)?;
         let mut kvs = self.select(
             &q.key,
             &q.range_end,
@@ -551,10 +555,14 @@ impl Shard {
         )
     }
 
-    fn op(&mut self, op: &RequestOp) -> Result<ResponseOp, Error> {
+    fn op(&mut self, op: &RequestOp, need_reply: bool) -> Result<ResponseOp, Error> {
         let mut out = ResponseOp::default();
         if let Some(q) = &op.request_range {
-            out.response_range = Some(self.range(q)?)
+            if need_reply {
+                out.response_range = Some(self.range(q)?)
+            } else {
+                self.validate_revision(q)?
+            }
         } else if let Some(p) = &op.request_put {
             let prev = self.select(&p.key, &[], i64::MAX).pop();
             if (p.ignore_value || p.ignore_lease) && prev.is_none() {
@@ -576,19 +584,27 @@ impl Shard {
             if x.lease != 0 && !self.leases.contains_key(&x.lease) {
                 return Err(missing());
             }
-            self.change(x, prev.clone(), 0);
+            let prev_kv = if need_reply && p.prev_kv {
+                prev.clone()
+            } else {
+                None
+            };
+            self.change(x, prev, 0);
             out.response_put = Some(PutResponse {
                 header: header(self.rev + 1),
-                prev_kv: prev.filter(|_| p.prev_kv),
+                prev_kv,
             })
         } else if let Some(d) = &op.request_delete_range {
             let mut prev = self.select(&d.key, &d.range_end, i64::MAX);
             let deleted = prev.len() as i64;
-            for x in &prev {
-                self.delete(x.clone())
-            }
-            if !d.prev_kv {
-                prev.clear()
+            if need_reply && d.prev_kv {
+                for x in &prev {
+                    self.delete(x.clone())
+                }
+            } else {
+                for x in prev.drain(..) {
+                    self.delete(x)
+                }
             }
             out.response_delete_range = Some(DeleteRangeResponse {
                 header: header(self.rev + i64::from(!self.changes.is_empty())),
@@ -598,12 +614,21 @@ impl Shard {
         } else if let Some(t) = &op.request_txn {
             let succeeded = t.compare.iter().all(|c| self.compare(c));
             let ops = if succeeded { &t.success } else { &t.failure };
-            let responses = ops.iter().map(|o| self.op(o)).collect::<Result<_, _>>()?;
-            out.response_txn = Some(TxnResponse {
-                header: header(self.rev + i64::from(!self.changes.is_empty())),
-                succeeded,
-                responses,
-            })
+            if need_reply {
+                let responses = ops
+                    .iter()
+                    .map(|o| self.op(o, true))
+                    .collect::<Result<_, _>>()?;
+                out.response_txn = Some(TxnResponse {
+                    header: header(self.rev + i64::from(!self.changes.is_empty())),
+                    succeeded,
+                    responses,
+                })
+            } else {
+                for o in ops {
+                    self.op(o, false)?;
+                }
+            }
         } else {
             return Err(invalid("invalid request"));
         }
@@ -666,13 +691,18 @@ impl Shard {
         })
     }
 
-    pub fn apply(&mut self, c: &Command, dispatches: &mut Vec<Dispatch>) -> Reply {
+    pub fn apply(
+        &mut self,
+        c: &Command,
+        need_reply: bool,
+        dispatches: &mut Vec<Dispatch>,
+    ) -> Reply {
         if c.renew {
             self.leases
                 .get(&c.lookup.as_ref().unwrap().id)
                 .ok_or_else(missing)?
                 .renew();
-            return self.read(c);
+            return if need_reply { self.read(c) } else { Ok(vec![]) };
         }
         if c.compact != 0 {
             if c.compact <= self.floor {
@@ -689,6 +719,9 @@ impl Shard {
             {
                 h.prune(self.floor)
             }
+            if !need_reply {
+                return Ok(vec![]);
+            }
             return Ok(CompactionResponse {
                 header: header(self.rev),
             }
@@ -702,7 +735,8 @@ impl Shard {
             });
         }
         let result = if let Some(op) = &c.op {
-            match self.op(op) {
+            match self.op(op, need_reply) {
+                Ok(_) if !need_reply => vec![],
                 Ok(o) => {
                     if let Some(r) = o.response_range {
                         r.encode_to_vec()
@@ -741,10 +775,14 @@ impl Shard {
                 let x = self.history(&k).get(rev).unwrap().clone();
                 self.delete(x)
             }
-            LeaseRevokeResponse {
-                header: header(self.rev + i64::from(!self.changes.is_empty())),
+            if need_reply {
+                LeaseRevokeResponse {
+                    header: header(self.rev + i64::from(!self.changes.is_empty())),
+                }
+                .encode_to_vec()
+            } else {
+                vec![]
             }
-            .encode_to_vec()
         };
         for id in added {
             if !self
@@ -980,11 +1018,11 @@ fn rollback_and_snapshot() {
         }),
         ..Default::default()
     };
-    assert!(s.apply(&c, &mut vec![]).is_err());
+    assert!(s.apply(&c, true, &mut vec![]).is_err());
     assert_eq!(s.rev, 1);
     assert!(s.events(0).is_empty());
     c.op = Some(put(0));
-    s.apply(&c, &mut vec![]).unwrap();
+    s.apply(&c, true, &mut vec![]).unwrap();
     let img = s.capture().image();
     s.restore(Image::decode(img.encode_to_vec().as_slice()).unwrap());
     assert_eq!(s.capture().image(), img)
@@ -1015,7 +1053,7 @@ mod tests {
         for id in [1, 2] {
             let mut c = put(&[id as u8], id);
             c.grants.push(LeaseGrantRequest { id, ttl: 10 });
-            s.apply(&c, &mut vec![]).unwrap();
+            assert!(s.apply(&c, false, &mut vec![]).unwrap().is_empty());
             batch.revoke.push(id);
             batch.expected_gen.insert(id, s.leases[&id].generation());
         }
@@ -1024,15 +1062,15 @@ mod tests {
             renew: true,
             ..Default::default()
         };
-        s.apply(&renew, &mut vec![]).unwrap();
+        s.apply(&renew, false, &mut vec![]).unwrap();
         s.restore(s.capture().image());
-        s.apply(&batch, &mut vec![]).unwrap();
+        s.apply(&batch, false, &mut vec![]).unwrap();
         assert!(s.leases[&1].keys.contains(&vec![1]));
         assert_eq!(s.select(&[1], &[], s.rev).len(), 1);
         assert!(!s.leases.contains_key(&2));
         assert!(s.select(&[2], &[], s.rev).is_empty());
         batch.expected_gen.clear();
-        s.apply(&batch, &mut vec![]).unwrap();
+        s.apply(&batch, true, &mut vec![]).unwrap();
         assert!(s.select(&[1], &[], s.rev).is_empty());
     }
 
@@ -1042,13 +1080,13 @@ mod tests {
         for id in [1, 2] {
             let mut c = put(b"a", id);
             c.grants.push(LeaseGrantRequest { id, ttl: 30 });
-            s.apply(&c, &mut vec![]).unwrap();
+            s.apply(&c, true, &mut vec![]).unwrap();
         }
         assert!(s.leases[&1].keys.is_empty());
         assert!(s.leases[&2].keys.contains(b"a".as_slice()));
-        s.apply(&put(b"a", 0), &mut vec![]).unwrap();
+        s.apply(&put(b"a", 0), true, &mut vec![]).unwrap();
         assert!(s.leases[&2].keys.is_empty());
-        s.apply(&put(b"b", 1), &mut vec![]).unwrap();
+        s.apply(&put(b"b", 1), true, &mut vec![]).unwrap();
         let delete = Command {
             op: Some(RequestOp {
                 request_delete_range: Some(DeleteRangeRequest {
@@ -1060,15 +1098,50 @@ mod tests {
             }),
             ..Default::default()
         };
-        s.apply(&delete, &mut vec![]).unwrap();
+        s.apply(&delete, false, &mut vec![]).unwrap();
         assert!(s.leases[&1].keys.is_empty());
+    }
+
+    #[test]
+    fn follower_validates_ranges_without_encoding_txn_responses() {
+        let mut s = Shard::new(0);
+        for revision in [5, 0] {
+            let txn = Command {
+                op: Some(RequestOp {
+                    request_txn: Some(TxnRequest {
+                        success: vec![
+                            put(b"x", 0).op.unwrap(),
+                            RequestOp {
+                                request_range: Some(RangeRequest {
+                                    key: b"x".into(),
+                                    revision,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let result = s.apply(&txn, false, &mut vec![]);
+            if revision > 0 {
+                assert_eq!(result, Err(future()));
+                assert!(s.events(0).is_empty());
+            } else {
+                assert_eq!(result, Ok(vec![]));
+                assert_eq!(s.rev, 2);
+            }
+        }
     }
 
     #[test]
     fn watches_share_committed_events_until_encoding() {
         let mut s = Shard::new(1);
         let c = put(b"x", 0);
-        s.apply(&c, &mut vec![]).unwrap();
+        s.apply(&c, false, &mut vec![]).unwrap();
         let (tx, mut rx) = Sink::channel();
         for watch_id in [1, 2] {
             s.watch(
@@ -1085,7 +1158,7 @@ mod tests {
             assert!(rx.try_recv().unwrap().response.created);
         }
         let mut dispatches = vec![];
-        s.apply(&c, &mut dispatches).unwrap();
+        s.apply(&c, false, &mut dispatches).unwrap();
         assert!(rx.is_empty());
         for d in dispatches {
             d.send()
@@ -1116,7 +1189,7 @@ mod tests {
         let c = put(b"x", 0);
         for _ in 0..=1024 {
             let mut dispatches = vec![];
-            s.apply(&c, &mut dispatches).unwrap();
+            s.apply(&c, false, &mut dispatches).unwrap();
             assert_eq!(dispatches.len(), 1);
             dispatches.pop().unwrap().send();
         }
