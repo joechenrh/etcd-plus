@@ -110,6 +110,8 @@ pub struct Command {
     pub change: Option<raft::eraftpb::ConfChange>,
     #[prost(map = "int64,uint64", tag = "9")]
     pub expected_gen: HashMap<i64, u64>,
+    #[prost(int64, repeated, tag = "10")]
+    pub renew_ids: Vec<i64>,
 }
 
 impl RequestOp {
@@ -697,6 +699,14 @@ impl Shard {
         need_reply: bool,
         dispatches: &mut Vec<Dispatch>,
     ) -> Reply {
+        if !c.renew_ids.is_empty() {
+            for id in &c.renew_ids {
+                if let Some(lease) = self.leases.get(id) {
+                    lease.renew();
+                }
+            }
+            return Ok(vec![]);
+        }
         if c.renew {
             self.leases
                 .get(&c.lookup.as_ref().unwrap().id)

@@ -143,11 +143,12 @@ fn save_snapshot(
     rx
 }
 
+type Renewals = Vec<(Command, Response)>;
 type Response = oneshot::Sender<Reply>;
 enum Input {
-    Raft(Message),
+    Raft(Box<Message>),
     SnapshotSent(u64, raft::SnapshotStatus),
-    Call(Command, Response),
+    Call(Box<Command>, Response),
 }
 
 const TICK: Duration = Duration::from_millis(50);
@@ -160,6 +161,7 @@ struct Group {
     seq: u64,
     applied: u64,
     last_snap: u64,
+    renewals: HashMap<Vec<u8>, (Instant, Renewals)>,
     pending: HashMap<Vec<u8>, (Instant, Command, Response)>,
     reads: Vec<(u64, Vec<u8>)>,
     ack: HashMap<u64, Instant>,
@@ -534,6 +536,7 @@ impl Engine {
                 seq: seq[i],
                 applied,
                 last_snap: applied,
+                renewals: HashMap::new(),
                 pending: HashMap::new(),
                 reads: vec![],
                 ack: HashMap::new(),
@@ -590,6 +593,12 @@ impl Engine {
         e
     }
 
+    fn request_key(&self) -> Vec<u8> {
+        let mut key = self.cfg.id.to_be_bytes().to_vec();
+        key.extend(self.id().to_be_bytes());
+        key
+    }
+
     fn id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -636,7 +645,7 @@ impl Engine {
             return self.remote(leader, 1, i, c.encode_to_vec()).await;
         }
         let (tx, rx) = oneshot::channel();
-        self.send(i, Input::Call(c, tx));
+        self.send(i, Input::Call(Box::new(c), tx));
         timeout(Duration::from_secs(4), rx)
             .await
             .map_err(|_| unavailable())?
@@ -984,7 +993,7 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
         if kind == 0 {
             let m = Message::decode(data.as_slice())?;
             if m.to == e.cfg.id && m.from == peer {
-                e.send(i, Input::Raft(m))
+                e.send(i, Input::Raft(Box::new(m)))
             }
             continue;
         }
@@ -1195,8 +1204,7 @@ impl Group {
             return;
         }
         let read = c.is_read();
-        let mut key = e.cfg.id.to_be_bytes().to_vec();
-        key.extend(e.id().to_be_bytes());
+        let key = e.request_key();
         if let Some(cc) = &c.change {
             match self.propose_change(key.clone(), cc) {
                 Ok(true) => {}
@@ -1235,6 +1243,8 @@ impl Group {
             self.node.tick();
         }
         self.update_leader(e);
+        self.renewals
+            .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(4));
         self.pending
             .retain(|_, (t, _, _)| t.elapsed() < Duration::from_secs(4));
         if !self.leader() {
@@ -1351,6 +1361,11 @@ impl Group {
                 pending.as_ref().is_some_and(|(_, _, tx)| !tx.is_closed()),
                 &mut dispatches,
             );
+            if let Some((_, waiters)) = self.renewals.remove(&ent.context) {
+                for (lookup, tx) in waiters {
+                    let _ = tx.send(state.read(&lookup));
+                }
+            }
             if !c.grants.is_empty() || !c.revoke.is_empty() {
                 let mut g = e.grants.lock().unwrap();
                 let mut bound = e.bound.write().unwrap();
@@ -1567,6 +1582,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 break;
             }
         }
+        let mut renewals: HashMap<usize, Renewals> = HashMap::new();
         let mut revokes: HashMap<usize, (Vec<i64>, Vec<Response>)> = HashMap::new();
         for (i, msg) in batch {
             let slot = i / e.workers.len();
@@ -1574,14 +1590,31 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             match msg {
                 Input::SnapshotSent(to, status) => g.node.report_snapshot(to, status),
                 Input::Raft(m) => {
-                    g.step(&e, m);
+                    g.step(&e, *m);
+                }
+                Input::Call(c, tx) if g.leader() && c.renew => {
+                    renewals.entry(slot).or_default().push((*c, tx))
                 }
                 Input::Call(c, tx) if g.leader() && !c.revoke.is_empty() => {
                     let (ids, waiters) = revokes.entry(slot).or_default();
                     ids.extend(c.revoke);
                     waiters.push(tx)
                 }
-                Input::Call(c, tx) => g.request(&e, c, tx),
+                Input::Call(c, tx) => g.request(&e, *c, tx),
+            }
+        }
+        for (slot, waiters) in renewals {
+            let g = &mut groups[slot];
+            let cmd = Command {
+                renew_ids: waiters
+                    .iter()
+                    .map(|(c, _)| c.lookup.as_ref().unwrap().id)
+                    .collect(),
+                ..Default::default()
+            };
+            let key = e.request_key();
+            if g.leader() && g.node.propose(key.clone(), cmd.encode_to_vec()).is_ok() {
+                g.renewals.insert(key, (Instant::now(), waiters));
             }
         }
         for (slot, (revoke, waiters)) in revokes {
@@ -1743,7 +1776,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    async fn snapshot_round(dir: &std::path::Path, restart: bool) {
+    async fn single_node(dir: &std::path::Path) -> Arc<Engine> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let cfg = Config {
@@ -1758,7 +1791,6 @@ mod tests {
             client_tls: Default::default(),
             peer_tls: Default::default(),
         };
-        let start = Instant::now();
         let e = Engine::start(Arc::new(cfg), listener).await;
         timeout(Duration::from_secs(10), async {
             while !e.states[0].read().unwrap().has_valid_lease() {
@@ -1767,6 +1799,51 @@ mod tests {
         })
         .await
         .unwrap();
+        e
+    }
+
+    #[tokio::test]
+    async fn batches_bound_renewals() {
+        let dir = std::env::temp_dir().join(format!("renew-{}", std::process::id()));
+        let e = single_node(&dir).await;
+        for id in [7, 8] {
+            e.grant(LeaseGrantRequest { id, ttl: 60 }).unwrap();
+            e.execute(RequestOp {
+                request_put: Some(PutRequest {
+                    key: format!("/keyspaces/tidb/1/{id}").into_bytes(),
+                    lease: id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let before = e.states[0].read().unwrap().applied;
+        let renew = |id| {
+            e.lease(
+                Command {
+                    lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
+                    renew: true,
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+        let (a, b) = tokio::join!(renew(7), renew(8));
+        let state = e.states[0].read().unwrap();
+        assert_eq!(state.applied, before + 1);
+        for (id, r) in [(7, a), (8, b)] {
+            let ttl = LeaseTimeToLiveResponse::decode(r.unwrap().as_slice()).unwrap();
+            assert_eq!((ttl.id, ttl.ttl), (id, 60));
+            assert_eq!(state.leases[&id].generation(), 2);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn snapshot_round(dir: &std::path::Path, restart: bool) {
+        let start = Instant::now();
+        let e = single_node(dir).await;
         if restart {
             assert!(start.elapsed() >= TICK * ELECTION_TICKS as u32);
         }
@@ -1806,10 +1883,10 @@ mod tests {
                 e.send(
                     0,
                     Input::Call(
-                        Command {
+                        Box::new(Command {
                             op: Some(put.clone()),
                             ..Default::default()
-                        },
+                        }),
                         tx,
                     ),
                 );
