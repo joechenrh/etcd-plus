@@ -2,7 +2,7 @@
 
 [etcd-plus](https://github.com/joechenrh/etcd-plus) is a high-density, etcd v3-compatible metadata service written in Rust. It uses Multi-Raft to spread independent keyspaces across consensus groups while sharing network workers and disk syncs.
 
-On a three-member loopback cluster, etcd-plus delivered **over 5.8× the memory density at 12,000 TCP connections** and **up to 2.2× the CPU efficiency** across the dedicated-client runs. It matched etcd v3.5.10 on **113/113 differential checks**.
+On a three-member loopback cluster with 12,000 TCP connections, etcd-plus used **83% less peak RSS** and **49% less server CPU time** than etcd v3.5.10. It matched etcd on **113/113 differential checks** through both the leader and a follower.
 
 The service targets keyspace-local KV, transaction, lease and watch workloads. Transactions must stay within one shard. Revisions are shard-local. The differential suite covers a subset of the v3 API. Review the [production readiness notes](docs/PRODUCTION_READINESS.md) before deploying, especially the limits around authentication, tenant access control and multi-host testing.
 
@@ -99,12 +99,12 @@ The [recorded comparison](docs/eval-rust.json) used three members with two CPUs 
 
 | Metric at 12,000 connections | etcd v3.5.10 | etcd-plus |
 |---|---:|---:|
-| Aggregate peak RSS | 2,408.4 MiB | 407.4 MiB |
-| Aggregate server CPU | 40.13 s | 18.73 s |
-| Read p99 | 87.70 ms | 1.55 ms |
-| CAS p99 | 126.33 ms | 57.83 ms |
+| Aggregate peak RSS | 2,426.3 MiB | 416.9 MiB |
+| Aggregate server CPU | 37.97 s | 19.26 s |
+| Read p99 | 78.57 ms | 2.57 ms |
+| CAS p99 | 210.96 ms | 8.85 ms |
 
-At equal work, the RSS ratio was 5.91× and the CPU ratio was 2.14×. At 6,000 connections the CPU ratio was 2.16× (31.44 vs 14.57 CPU seconds). Results vary with connection sharing. At 10,000 keyspaces sharing 32 clients, etcd-plus used less memory but more CPU and had higher CAS p99.
+At 6,000 connections, etcd-plus used 13.91 CPU seconds against etcd’s 29.74, but its CAS p99 reached 385.1 ms against 301.4 ms. See the [full comparison](docs/PRODUCTION_READINESS.md#density-comparison) for all five workloads.
 
 ### Reproduce
 
