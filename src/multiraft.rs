@@ -113,9 +113,7 @@ async fn persist(tx: &Tx<Write>, records: Vec<(u32, Record)>) {
 type EncodedSnapshot = (u64, Arc<Vec<u8>>);
 
 fn encode_snapshot(capture: Captured, membership: Membership) -> Vec<u8> {
-    let mut image = capture.image();
-    image.membership = Some(membership);
-    image.encode_to_vec()
+    capture.raft_image(membership).encode_to_vec()
 }
 
 fn snapshot_data(
@@ -268,6 +266,25 @@ impl Membership {
     }
 }
 
+impl ReconfigIntent {
+    fn pending_change(&self, current: &Membership) -> Option<ConfChange> {
+        let mut cc = ConfChange::default();
+        if let Some(peer) = self.members.iter().find(|p| !current.contains(p.id)) {
+            cc.node_id = peer.id;
+            cc.context = peer.encode_to_vec();
+            cc.set_change_type(ConfChangeType::AddNode);
+        } else {
+            let peer = current
+                .members
+                .iter()
+                .find(|p| !self.members.iter().any(|target| target.id == p.id))?;
+            cc.node_id = peer.id;
+            cc.set_change_type(ConfChangeType::RemoveNode);
+        }
+        Some(cc)
+    }
+}
+
 impl Engine {
     fn refresh_peers(self: &Arc<Self>) {
         let memberships = self.memberships.read().unwrap();
@@ -331,67 +348,99 @@ impl Engine {
     }
 
     pub async fn change_member(&self, change: MemberChange) -> Result<u64, Error> {
-        let _guard = self.changes.lock().await;
-        let mut cc = ConfChange::default();
-        let add = matches!(change, MemberChange::Add(_));
-        {
+        let guard = self.changes.lock().await;
+        let (id, intent) = {
+            let state = self.states[0].read().unwrap();
             let memberships = self.memberships.read().unwrap();
             let first = &memberships[0];
-            match change {
+            if first.members.is_empty() {
+                return Err(unavailable());
+            }
+            if let Some(old) = &state.intent {
+                if memberships.iter().any(|m| old.pending_change(m).is_some()) {
+                    return Err(unavailable());
+                }
+            }
+            let mut members = first.members.clone();
+            let id = match change {
                 MemberChange::Add(peer) => {
-                    let id = if let Some(p) = first.members.iter().find(|p| p.peer == peer) {
-                        if memberships.iter().all(|m| m.contains(p.id)) {
-                            return Err((6, "peer already exists".into()));
-                        }
-                        p.id
-                    } else {
-                        first.max_id + 1
-                    };
+                    if members.iter().any(|p| p.peer == peer) {
+                        return Err((6, "peer already exists".into()));
+                    }
+                    let id = first.max_id + 1;
                     if id > 65535 {
                         return Err((8, "member IDs exhausted".into()));
                     }
                     let client = self.cfg.clients.get(&id).cloned().unwrap_or_default();
-                    cc.node_id = id;
-                    cc.context = PeerInfo { id, peer, client }.encode_to_vec();
-                    cc.set_change_type(ConfChangeType::AddNode);
+                    members.push(PeerInfo { id, peer, client });
+                    id
                 }
                 MemberChange::Remove(id) => {
-                    if !memberships.iter().any(|m| m.contains(id)) {
+                    if !first.contains(id) {
                         return Err((5, "unknown member".into()));
                     }
-                    cc.node_id = id;
-                    cc.set_change_type(ConfChangeType::RemoveNode);
+                    if members.len() == 1 {
+                        return Err(invalid("cannot remove last voter"));
+                    }
+                    members.retain(|p| p.id != id);
+                    id
+                }
+            };
+            (
+                id,
+                ReconfigIntent {
+                    version: state.intent.as_ref().map_or(1, |old| old.version + 1),
+                    members,
+                },
+            )
+        };
+        self.call(
+            0,
+            Command {
+                intent: Some(intent.clone()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await?;
+        drop(guard);
+        timeout(Duration::from_secs(30), async {
+            while self
+                .memberships
+                .read()
+                .unwrap()
+                .iter()
+                .any(|m| intent.pending_change(m).is_some())
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+            id
+        })
+        .await
+        .map_err(|_| unavailable())
+    }
+
+    async fn reconcile(&self) {
+        let _guard = self.changes.lock().await;
+        for i in 0..self.states.len() {
+            let change = {
+                let state = self.states[0].read().unwrap();
+                if !state.has_valid_lease() {
+                    return;
+                }
+                let Some(intent) = &state.intent else { return };
+                intent.pending_change(&self.memberships.read().unwrap()[i])
+            };
+            if let Some(change) = change {
+                let cmd = Command {
+                    change: Some(change),
+                    ..Default::default()
+                };
+                if self.call(i, cmd, false).await.is_err() {
+                    return;
                 }
             }
         }
-        let id = cc.node_id;
-        timeout(Duration::from_secs(30), async {
-            for i in 0..self.states.len() {
-                let mut applied = false;
-                loop {
-                    if !applied {
-                        let cmd = Command {
-                            change: Some(cc.clone()),
-                            ..Default::default()
-                        };
-                        match self.call(i, cmd, false).await {
-                            Ok(_) => applied = true,
-                            Err((14, _)) => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    if (applied || id == self.cfg.id)
-                        && self.memberships.read().unwrap()[i].contains(id) == add
-                    {
-                        break;
-                    }
-                    sleep(Duration::from_millis(20)).await;
-                }
-            }
-            Ok(id)
-        })
-        .await
-        .map_err(|_| unavailable())?
     }
 
     pub fn leader_count(&self) -> usize {
@@ -594,6 +643,15 @@ impl Engine {
         for (gs, input) in groups.into_iter().zip(inputs) {
             tokio::spawn(worker(e.clone(), gs, input));
         }
+        let coordinator = e.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_millis(250)).await;
+                if coordinator.leaders[0].load(Ordering::Relaxed) == coordinator.cfg.id {
+                    coordinator.reconcile().await;
+                }
+            }
+        });
         let engine = e.clone();
         tokio::spawn(async move {
             while let Ok((s, _)) = listener.accept().await {
@@ -1997,11 +2055,11 @@ mod tests {
         fs::remove_dir_all(path).unwrap()
     }
 
-    async fn check_cluster(
+    async fn start_cluster(
         path: &std::path::Path,
         peers: &mut std::collections::BTreeMap<u64, String>,
-        restart: bool,
-    ) {
+        shards: usize,
+    ) -> Vec<Arc<Engine>> {
         let mut listeners = vec![];
         for id in 1..=3 {
             let l = TcpListener::bind(peers.get(&id).map(String::as_str).unwrap_or("127.0.0.1:0"))
@@ -2020,7 +2078,7 @@ mod tests {
                         dir: path.join(id.to_string()),
                         peers: peers.clone(),
                         clients: Default::default(),
-                        shards: 1,
+                        shards,
                         retain: 10,
                         quota: 64,
                         join: false,
@@ -2032,6 +2090,76 @@ mod tests {
                 .await,
             )
         }
+        engines
+    }
+
+    #[tokio::test]
+    async fn reconciles_interrupted_membership_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = start_cluster(dir.path(), &mut Default::default(), 3).await;
+        timeout(Duration::from_secs(15), async {
+            let leader = loop {
+                if let Some(node) = nodes
+                    .iter()
+                    .find(|e| e.states[0].read().unwrap().has_valid_lease())
+                {
+                    break node;
+                }
+                sleep(TICK).await;
+            };
+            let guard = leader.changes.lock().await;
+            let mut members = leader.memberships.read().unwrap()[0].members.clone();
+            let removed = members.iter().find(|p| p.id != leader.cfg.id).unwrap().id;
+            members.retain(|p| p.id != removed);
+            let intent = ReconfigIntent {
+                version: 1,
+                members,
+            };
+            let change = intent.pending_change(&leader.memberships.read().unwrap()[0]);
+            leader
+                .call(
+                    0,
+                    Command {
+                        intent: Some(intent),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            leader
+                .call(
+                    0,
+                    Command {
+                        change,
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(leader.memberships.read().unwrap()[1].contains(removed));
+            drop(guard);
+            while nodes.iter().filter(|e| e.cfg.id != removed).any(|e| {
+                e.memberships
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.contains(removed))
+            }) {
+                sleep(TICK).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn check_cluster(
+        path: &std::path::Path,
+        peers: &mut std::collections::BTreeMap<u64, String>,
+        restart: bool,
+    ) {
+        let engines = start_cluster(path, peers, 1).await;
         let key = b"test".to_vec();
         let read = Command {
             op: Some(RequestOp {

@@ -90,6 +90,16 @@ impl Lease {
     }
 }
 
+const INTENT_KEY: &str = "/_etcd_plus/membership/intent";
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ReconfigIntent {
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub members: Vec<PeerInfo>,
+}
+
 #[derive(Clone, Message)]
 pub struct Command {
     #[prost(message, optional, tag = "1")]
@@ -112,6 +122,8 @@ pub struct Command {
     pub expected_gen: HashMap<i64, u64>,
     #[prost(int64, repeated, tag = "10")]
     pub renew_ids: Vec<i64>,
+    #[prost(message, optional, tag = "11")]
+    pub intent: Option<ReconfigIntent>,
 }
 
 impl RequestOp {
@@ -160,6 +172,8 @@ pub struct Image {
     pub membership: Option<Membership>,
     #[prost(map = "int64,uint64", tag = "7")]
     generations: HashMap<i64, u64>,
+    #[prost(map = "string,bytes", tag = "8")]
+    internal: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -357,6 +371,7 @@ pub struct Shard {
     buckets: HashMap<Arc<str>, KsBucket>,
     other: BTreeMap<Vec<u8>, History>,
     pub leases: HashMap<i64, Lease>,
+    pub intent: Option<ReconfigIntent>,
     hub: WatchHub,
     changes: Vec<Arc<Event>>,
 }
@@ -699,6 +714,14 @@ impl Shard {
         need_reply: bool,
         dispatches: &mut Vec<Dispatch>,
     ) -> Reply {
+        if let Some(intent) = &c.intent {
+            // Concurrent coordinators may have built targets from the same previous intent.
+            if intent.version != self.intent.as_ref().map_or(1, |old| old.version + 1) {
+                return Err((14, "membership changed concurrently".into()));
+            }
+            self.intent = Some(intent.clone());
+            return Ok(vec![]);
+        }
         if !c.renew_ids.is_empty() {
             for id in &c.renew_ids {
                 if let Some(lease) = self.leases.get(id) {
@@ -911,6 +934,7 @@ impl Shard {
 
     pub fn capture(&self) -> Captured {
         Captured {
+            intent: self.intent.clone(),
             events: self
                 .all()
                 .flat_map(|h| &h.versions)
@@ -918,6 +942,7 @@ impl Shard {
                 .collect(),
             image: Image {
                 membership: None,
+                internal: HashMap::new(),
                 generations: self
                     .leases
                     .iter()
@@ -943,6 +968,10 @@ impl Shard {
 
     pub fn restore(&mut self, img: Image) {
         let mut s = Self::new(self.retain);
+        s.intent = img
+            .internal
+            .get(INTENT_KEY)
+            .map(|data| ReconfigIntent::decode(data.as_slice()).unwrap());
         s.rev = img.rev;
         s.floor = img.floor;
         for (k, r) in img.floors {
@@ -995,13 +1024,24 @@ impl Shard {
 }
 
 pub struct Captured {
+    intent: Option<ReconfigIntent>,
     floors: Vec<(Arc<str>, i64)>,
     events: Vec<(usize, Arc<Event>)>,
     image: Image,
 }
 
 impl Captured {
-    pub fn image(mut self) -> Image {
+    pub fn raft_image(mut self, membership: Membership) -> Image {
+        self.image.membership = Some(membership);
+        if let Some(intent) = self.intent.take() {
+            self.image
+                .internal
+                .insert(INTENT_KEY.into(), intent.encode_to_vec());
+        }
+        self.image()
+    }
+
+    fn image(mut self) -> Image {
         self.events
             .sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
         self.image.floors = self
@@ -1054,6 +1094,34 @@ fn rollback_and_snapshot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_intent_survives_only_raft_snapshots() {
+        let mut state = Shard::new(2);
+        let cmd = Command {
+            intent: Some(ReconfigIntent {
+                version: 1,
+                members: vec![PeerInfo {
+                    id: 1,
+                    peer: "localhost:2380".into(),
+                    client: "localhost:2379".into(),
+                }],
+            }),
+            ..Default::default()
+        };
+        state.apply(&cmd, true, &mut vec![]).unwrap();
+        assert_eq!(state.rev, 1);
+        assert!(state.select(INTENT_KEY.as_bytes(), &[], 1).is_empty());
+        assert!(state.capture().image().internal.is_empty());
+        let data = state
+            .capture()
+            .raft_image(Membership::default())
+            .encode_to_vec();
+        let mut restored = Shard::new(2);
+        restored.restore(Image::decode(data.as_slice()).unwrap());
+        assert_eq!(restored.intent, cmd.intent);
+        assert!(restored.apply(&cmd, true, &mut vec![]).is_err());
+    }
 
     fn put(key: &[u8], lease: i64) -> Command {
         Command {
