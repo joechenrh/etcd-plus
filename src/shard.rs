@@ -1,9 +1,9 @@
 use crate::pb::*;
 use prost::Message;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -56,18 +56,31 @@ pub fn now() -> i64 {
 
 pub struct Lease {
     pub ttl: i64,
-    pub deadline: AtomicI64,
+    deadline: AtomicI64,
+    generation: AtomicU64,
+    keys: HashSet<Vec<u8>>,
 }
 
 impl Lease {
     pub fn new(ttl: i64) -> Self {
         Self {
             ttl,
+            generation: AtomicU64::new(1),
+            keys: HashSet::new(),
             deadline: AtomicI64::new(now() + ttl * 1000),
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
     pub fn renew(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.extend_deadline()
+    }
+
+    pub fn extend_deadline(&self) {
         self.deadline
             .fetch_max(now() + self.ttl * 1000, Ordering::Relaxed);
     }
@@ -95,6 +108,8 @@ pub struct Command {
     pub export: bool,
     #[prost(message, optional, tag = "8")]
     pub change: Option<raft::eraftpb::ConfChange>,
+    #[prost(map = "int64,uint64", tag = "9")]
+    pub expected_gen: HashMap<i64, u64>,
 }
 
 impl RequestOp {
@@ -141,6 +156,8 @@ pub struct Image {
     floors: HashMap<String, i64>,
     #[prost(message, optional, tag = "6")]
     pub membership: Option<Membership>,
+    #[prost(map = "int64,uint64", tag = "7")]
+    generations: HashMap<i64, u64>,
 }
 
 #[derive(Default)]
@@ -628,9 +645,6 @@ impl Shard {
         }
         if let Some(q) = &c.lookup {
             let l = self.leases.get(&q.id).ok_or_else(missing)?;
-            if c.renew {
-                l.renew()
-            }
             let mut res = LeaseTimeToLiveResponse {
                 header: header(self.rev),
                 id: q.id,
@@ -639,12 +653,8 @@ impl Shard {
                 ..Default::default()
             };
             if q.keys {
-                res.keys = self
-                    .all()
-                    .filter_map(|h| h.get(self.rev))
-                    .filter(|x| x.lease == q.id)
-                    .map(|x| x.key.clone())
-                    .collect()
+                res.keys = l.keys.iter().cloned().collect();
+                res.keys.sort();
             }
             return Ok(res.encode_to_vec());
         }
@@ -657,6 +667,13 @@ impl Shard {
     }
 
     pub fn apply(&mut self, c: &Command, dispatches: &mut Vec<Dispatch>) -> Reply {
+        if c.renew {
+            self.leases
+                .get(&c.lookup.as_ref().unwrap().id)
+                .ok_or_else(missing)?
+                .renew();
+            return self.read(c);
+        }
         if c.compact != 0 {
             if c.compact <= self.floor {
                 return Err(compacted());
@@ -708,17 +725,20 @@ impl Shard {
                 }
             }
         } else {
+            let mut keys = vec![];
             for id in &c.revoke {
-                self.leases.remove(id);
+                let expected = c.expected_gen.get(id).copied().unwrap_or_default();
+                if let Some(l) = self.leases.get(id) {
+                    if expected != 0 && l.generation() != expected {
+                        continue;
+                    }
+                    keys.extend(self.leases.remove(id).unwrap().keys);
+                }
             }
-            let mut keys: Vec<_> = self
-                .all()
-                .filter_map(|h| h.get(self.rev))
-                .filter(|x| c.revoke.contains(&x.lease))
-                .cloned()
-                .collect();
-            keys.sort_by(|a, b| a.key.cmp(&b.key));
-            for x in keys {
+            keys.sort_unstable();
+            let rev = self.rev;
+            for k in keys {
+                let x = self.history(&k).get(rev).unwrap().clone();
                 self.delete(x)
             }
             LeaseRevokeResponse {
@@ -739,7 +759,22 @@ impl Shard {
             self.rev += 1;
             let mut touched = std::collections::HashSet::new();
             for e in &self.changes {
-                let k = &e.kv.as_ref().unwrap().key;
+                let kv = e.kv.as_ref().unwrap();
+                let k = &kv.key;
+                // Update the reverse index only after the entire transaction succeeds.
+                let old = e.prev_kv.as_ref().map_or(0, |x| x.lease);
+                if old != kv.lease {
+                    if let Some(l) = self.leases.get_mut(&old) {
+                        l.keys.remove(k);
+                    }
+                    if kv.lease != 0 {
+                        self.leases
+                            .get_mut(&kv.lease)
+                            .unwrap()
+                            .keys
+                            .insert(k.clone());
+                    }
+                }
                 if self.retain > 0 {
                     if let Some((ks, _)) = split(k) {
                         let b = self.buckets.get_mut(ks).unwrap();
@@ -835,6 +870,11 @@ impl Shard {
                 .collect(),
             image: Image {
                 membership: None,
+                generations: self
+                    .leases
+                    .iter()
+                    .map(|(&id, l)| (id, l.generation()))
+                    .collect(),
                 rev: self.rev,
                 floor: self.floor,
                 events: vec![],
@@ -874,8 +914,25 @@ impl Shard {
             })
         }
         for l in img.leases {
-            s.leases.insert(l.id, Lease::new(l.ttl));
+            let lease = Lease::new(l.ttl);
+            if let Some(&generation) = img.generations.get(&l.id) {
+                lease.generation.store(generation, Ordering::Relaxed);
+            }
+            s.leases.insert(l.id, lease);
         }
+        let mut leases = std::mem::take(&mut s.leases);
+        for kv in s
+            .all()
+            .filter_map(|h| h.get(s.rev))
+            .filter(|x| x.lease != 0)
+        {
+            leases
+                .get_mut(&kv.lease)
+                .unwrap()
+                .keys
+                .insert(kv.key.clone());
+        }
+        s.leases = leases;
         for w in std::mem::take(&mut self.hub.prefixes)
             .into_values()
             .flatten()
@@ -949,6 +1006,62 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn expiration_skips_renewed_lease_after_snapshot() {
+        let mut s = Shard::new(0);
+        let mut batch = Command::default();
+        for id in [1, 2] {
+            let mut c = put(&[id as u8], id);
+            c.grants.push(LeaseGrantRequest { id, ttl: 10 });
+            s.apply(&c, &mut vec![]).unwrap();
+            batch.revoke.push(id);
+            batch.expected_gen.insert(id, s.leases[&id].generation());
+        }
+        let renew = Command {
+            lookup: Some(LeaseTimeToLiveRequest { id: 1, keys: false }),
+            renew: true,
+            ..Default::default()
+        };
+        s.apply(&renew, &mut vec![]).unwrap();
+        s.restore(s.capture().image());
+        s.apply(&batch, &mut vec![]).unwrap();
+        assert!(s.leases[&1].keys.contains(&vec![1]));
+        assert_eq!(s.select(&[1], &[], s.rev).len(), 1);
+        assert!(!s.leases.contains_key(&2));
+        assert!(s.select(&[2], &[], s.rev).is_empty());
+        batch.expected_gen.clear();
+        s.apply(&batch, &mut vec![]).unwrap();
+        assert!(s.select(&[1], &[], s.rev).is_empty());
+    }
+
+    #[test]
+    fn lease_index_tracks_moves_detaches_and_deletes() {
+        let mut s = Shard::new(0);
+        for id in [1, 2] {
+            let mut c = put(b"a", id);
+            c.grants.push(LeaseGrantRequest { id, ttl: 30 });
+            s.apply(&c, &mut vec![]).unwrap();
+        }
+        assert!(s.leases[&1].keys.is_empty());
+        assert!(s.leases[&2].keys.contains(b"a".as_slice()));
+        s.apply(&put(b"a", 0), &mut vec![]).unwrap();
+        assert!(s.leases[&2].keys.is_empty());
+        s.apply(&put(b"b", 1), &mut vec![]).unwrap();
+        let delete = Command {
+            op: Some(RequestOp {
+                request_delete_range: Some(DeleteRangeRequest {
+                    key: b"b".into(),
+                    range_end: b"c".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.apply(&delete, &mut vec![]).unwrap();
+        assert!(s.leases[&1].keys.is_empty());
     }
 
     #[test]

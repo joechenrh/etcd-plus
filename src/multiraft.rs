@@ -192,6 +192,14 @@ pub enum MemberChange {
     Remove(u64),
 }
 
+struct Reservation {
+    lease: Lease,
+    claim: Option<Claim>,
+}
+struct Claim {
+    shard: usize,
+    claimed_at: Instant,
+}
 pub struct Engine {
     pub cfg: Arc<Config>,
     pub states: Vec<Arc<RwLock<Shard>>>,
@@ -205,7 +213,7 @@ pub struct Engine {
     changes: tokio::sync::Mutex<()>,
     waiting: Mutex<HashMap<u64, Response>>,
     next: AtomicU64,
-    pub grants: Mutex<HashMap<i64, (Lease, Option<usize>)>>,
+    grants: Mutex<HashMap<i64, Reservation>>,
     quotas: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
@@ -672,8 +680,8 @@ impl Engine {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(&id, (l, b))| {
-                (b.is_none() && l.remaining() > 0).then_some(LeaseStatus { id })
+            .filter_map(|(&id, grant)| {
+                (grant.claim.is_none() && grant.lease.remaining() > 0).then_some(LeaseStatus { id })
             })
             .collect();
         LeaseLeasesResponse {
@@ -721,7 +729,13 @@ impl Engine {
         if g.contains_key(&id) || self.locate(id).is_some() {
             return Err((6, "etcdserver: lease already exists".into()));
         }
-        g.insert(id, (Lease::new(ttl), None));
+        g.insert(
+            id,
+            Reservation {
+                lease: Lease::new(ttl),
+                claim: None,
+            },
+        );
         Ok(LeaseGrantResponse {
             id,
             ttl,
@@ -745,11 +759,15 @@ impl Engine {
 
     fn claim(&self, id: i64, i: usize) -> Reply {
         let mut g = self.grants.lock().unwrap();
-        let (l, b) = g.get_mut(&id).ok_or_else(missing)?;
-        if b.is_some() || l.remaining() == 0 {
+        let grant = g.get_mut(&id).ok_or_else(missing)?;
+        let l = &grant.lease;
+        if grant.claim.is_some() || l.remaining() == 0 {
             return Err(missing());
         }
-        *b = Some(i);
+        grant.claim = Some(Claim {
+            shard: i,
+            claimed_at: Instant::now(),
+        });
         Ok(LeaseGrantRequest { id, ttl: l.ttl }.encode_to_vec())
     }
 
@@ -816,9 +834,10 @@ impl Engine {
                 return self.remote(node, 3, 0, c.encode_to_vec()).await;
             }
             let mut g = self.grants.lock().unwrap();
-            let (l, b) = g.get(&id).ok_or_else(missing)?;
-            if let Some(i) = b.filter(|_| !c.renew) {
-                shard = Some(i)
+            let grant = g.get(&id).ok_or_else(missing)?;
+            let l = &grant.lease;
+            if let Some(claim) = grant.claim.as_ref().filter(|_| !c.renew) {
+                shard = Some(claim.shard)
             } else {
                 if l.remaining() == 0 {
                     return Err(missing());
@@ -986,7 +1005,9 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
 
 impl Command {
     fn is_read(&self) -> bool {
-        self.export || self.lookup.is_some() || self.op.as_ref().is_some_and(RequestOp::read_only)
+        self.export
+            || (self.lookup.is_some() && !self.renew)
+            || self.op.as_ref().is_some_and(RequestOp::read_only)
     }
 }
 
@@ -999,7 +1020,16 @@ fn quorum_time(ack: &HashMap<u64, Instant>, voters: usize) -> Option<Instant> {
 impl Group {
     fn update_leader(&self, e: &Engine) {
         let leader = self.node.raft.leader_id;
-        if e.leaders[self.id as usize].swap(leader, Ordering::Relaxed) != leader {
+        let shard = self.id as usize;
+        let previous = e.leaders[shard].swap(leader, Ordering::Relaxed);
+        if previous != leader {
+            if previous != 0 {
+                for grant in e.grants.lock().unwrap().values_mut() {
+                    if grant.claim.as_ref().is_some_and(|c| c.shard == shard) {
+                        grant.claim = None;
+                    }
+                }
+            }
             metrics::CHANGES.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1167,10 +1197,16 @@ impl Group {
 
     fn tick(&mut self, e: &Engine) {
         if self.id == 0 {
-            e.grants
-                .lock()
-                .unwrap()
-                .retain(|_, (l, _)| l.remaining() > 0)
+            e.grants.lock().unwrap().retain(|_, grant| {
+                if grant
+                    .claim
+                    .as_ref()
+                    .is_some_and(|c| c.claimed_at.elapsed() >= FORWARD_TIMEOUT)
+                {
+                    grant.claim = None;
+                }
+                grant.lease.remaining() > 0
+            })
         }
         let was_leader = self.leader();
         self.node.tick();
@@ -1186,23 +1222,25 @@ impl Group {
         if self.term != self.node.raft.term {
             self.term = self.node.raft.term;
             for l in self.state.read().unwrap().leases.values() {
-                l.renew()
+                l.extend_deadline()
             }
         }
         self.publish(e);
-        let revoke: Vec<_> = self
+        let expected_gen: HashMap<_, _> = self
             .state
             .read()
             .unwrap()
             .leases
             .iter()
-            .filter_map(|(&id, l)| (l.remaining() == 0).then_some(id))
+            .filter(|(_, l)| l.remaining() == 0)
+            .map(|(&id, l)| (id, l.generation()))
             .collect();
-        if !revoke.is_empty() {
+        if !expected_gen.is_empty() {
             self.request(
                 e,
                 Command {
-                    revoke,
+                    revoke: expected_gen.keys().copied().collect(),
+                    expected_gen,
                     ..Default::default()
                 },
                 oneshot::channel().0,
@@ -1291,12 +1329,14 @@ impl Group {
                     if state.leases.contains_key(&grant.id) {
                         bound.insert(grant.id, self.id as usize);
                         g.remove(&grant.id);
-                    } else if let Some((_, b)) = g.get_mut(&grant.id) {
-                        *b = None
+                    } else if let Some(reservation) = g.get_mut(&grant.id) {
+                        reservation.claim = None
                     }
                 }
                 for id in &c.revoke {
-                    bound.remove(id);
+                    if !state.leases.contains_key(id) {
+                        bound.remove(id);
+                    }
                 }
             }
             drop(state);
@@ -1371,11 +1411,15 @@ impl Group {
         self.membership.validate(&s);
         self.update_membership(e);
         let mut state = self.state.write().unwrap();
+        let mut grants = e.grants.lock().unwrap();
         let mut bound = e.bound.write().unwrap();
         for id in state.leases.keys() {
             bound.remove(id);
         }
         state.restore(image);
+        for id in state.leases.keys() {
+            grants.remove(id);
+        }
         bound.extend(state.leases.keys().map(|&id| (id, self.id as usize)));
         self.node.store().wl().apply_snapshot(s).unwrap();
     }
@@ -1660,6 +1704,24 @@ mod tests {
         let key = b"/keyspaces/tidb/1/test".to_vec();
         if !restart {
             let id = e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap().id;
+            e.claim(id, 0).unwrap();
+            assert_eq!(e.claim(id, 0), Err(missing()));
+            e.grants
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .claim
+                .as_mut()
+                .unwrap()
+                .claimed_at -= FORWARD_TIMEOUT;
+            timeout(Duration::from_secs(1), async {
+                while e.local_leases().leases.is_empty() {
+                    sleep(Duration::from_millis(10)).await
+                }
+            })
+            .await
+            .unwrap();
             let put = RequestOp {
                 request_put: Some(PutRequest {
                     key: key.clone(),
