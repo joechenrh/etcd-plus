@@ -3,7 +3,7 @@ use prost::Message;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -57,7 +57,7 @@ pub fn now() -> i64 {
 pub struct Lease {
     pub ttl: i64,
     deadline: AtomicI64,
-    generation: AtomicU64,
+    expiring: AtomicBool,
     keys: HashSet<Vec<u8>>,
 }
 
@@ -65,19 +65,30 @@ impl Lease {
     pub fn new(ttl: i64) -> Self {
         Self {
             ttl,
-            generation: AtomicU64::new(1),
+            expiring: AtomicBool::new(false),
             keys: HashSet::new(),
             deadline: AtomicI64::new(now() + ttl * 1000),
         }
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+    pub fn is_expiring(&self) -> bool {
+        self.expiring.load(Ordering::Acquire)
     }
 
-    pub fn renew(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        self.extend_deadline()
+    pub fn mark_expiring(&self) {
+        self.expiring.store(true, Ordering::Release);
+    }
+
+    pub fn clear_expiring(&self) {
+        self.expiring.store(false, Ordering::Release);
+    }
+
+    fn try_renew(&self) -> bool {
+        if self.is_expiring() {
+            return false;
+        }
+        self.extend_deadline();
+        true
     }
 
     pub fn extend_deadline(&self) {
@@ -118,10 +129,6 @@ pub struct Command {
     pub export: bool,
     #[prost(message, optional, tag = "8")]
     pub change: Option<raft::eraftpb::ConfChange>,
-    #[prost(map = "int64,uint64", tag = "9")]
-    pub expected_gen: HashMap<i64, u64>,
-    #[prost(int64, repeated, tag = "10")]
-    pub renew_ids: Vec<i64>,
     #[prost(message, optional, tag = "11")]
     pub intent: Option<ReconfigIntent>,
 }
@@ -170,8 +177,6 @@ pub struct Image {
     floors: HashMap<String, i64>,
     #[prost(message, optional, tag = "6")]
     pub membership: Option<Membership>,
-    #[prost(map = "int64,uint64", tag = "7")]
-    generations: HashMap<i64, u64>,
     #[prost(map = "string,bytes", tag = "8")]
     internal: HashMap<String, Vec<u8>>,
 }
@@ -687,6 +692,9 @@ impl Shard {
         }
         if let Some(q) = &c.lookup {
             let l = self.leases.get(&q.id).ok_or_else(missing)?;
+            if c.renew && !l.try_renew() {
+                return Err(missing());
+            }
             let mut res = LeaseTimeToLiveResponse {
                 header: header(self.rev),
                 id: q.id,
@@ -721,21 +729,6 @@ impl Shard {
             }
             self.intent = Some(intent.clone());
             return Ok(vec![]);
-        }
-        if !c.renew_ids.is_empty() {
-            for id in &c.renew_ids {
-                if let Some(lease) = self.leases.get(id) {
-                    lease.renew();
-                }
-            }
-            return Ok(vec![]);
-        }
-        if c.renew {
-            self.leases
-                .get(&c.lookup.as_ref().unwrap().id)
-                .ok_or_else(missing)?
-                .renew();
-            return if need_reply { self.read(c) } else { Ok(vec![]) };
         }
         if c.compact != 0 {
             if c.compact <= self.floor {
@@ -794,12 +787,8 @@ impl Shard {
         } else {
             let mut keys = vec![];
             for id in &c.revoke {
-                let expected = c.expected_gen.get(id).copied().unwrap_or_default();
-                if let Some(l) = self.leases.get(id) {
-                    if expected != 0 && l.generation() != expected {
-                        continue;
-                    }
-                    keys.extend(self.leases.remove(id).unwrap().keys);
+                if let Some(l) = self.leases.remove(id) {
+                    keys.extend(l.keys);
                 }
             }
             keys.sort_unstable();
@@ -943,11 +932,6 @@ impl Shard {
             image: Image {
                 membership: None,
                 internal: HashMap::new(),
-                generations: self
-                    .leases
-                    .iter()
-                    .map(|(&id, l)| (id, l.generation()))
-                    .collect(),
                 rev: self.rev,
                 floor: self.floor,
                 events: vec![],
@@ -992,11 +976,7 @@ impl Shard {
             })
         }
         for l in img.leases {
-            let lease = Lease::new(l.ttl);
-            if let Some(&generation) = img.generations.get(&l.id) {
-                lease.generation.store(generation, Ordering::Relaxed);
-            }
-            s.leases.insert(l.id, lease);
+            s.leases.insert(l.id, Lease::new(l.ttl));
         }
         let mut leases = std::mem::take(&mut s.leases);
         for kv in s
@@ -1138,31 +1118,26 @@ mod tests {
     }
 
     #[test]
-    fn expiration_skips_renewed_lease_after_snapshot() {
+    fn renewal_extends_deadline_unless_expiring() {
         let mut s = Shard::new(0);
-        let mut batch = Command::default();
-        for id in [1, 2] {
-            let mut c = put(&[id as u8], id);
-            c.grants.push(LeaseGrantRequest { id, ttl: 10 });
-            assert!(s.apply(&c, false, &mut vec![]).unwrap().is_empty());
-            batch.revoke.push(id);
-            batch.expected_gen.insert(id, s.leases[&id].generation());
-        }
-        let renew = Command {
+        s.leases.insert(1, Lease::new(60));
+        let l = &s.leases[&1];
+        let mut c = Command {
             lookup: Some(LeaseTimeToLiveRequest { id: 1, keys: false }),
-            renew: true,
             ..Default::default()
         };
-        s.apply(&renew, false, &mut vec![]).unwrap();
+        l.deadline.store(0, Ordering::Relaxed);
+        s.read(&c).unwrap();
+        assert_eq!(l.remaining(), 0);
+        c.renew = true;
+        s.read(&c).unwrap();
+        assert!(l.remaining() > 0);
+        l.mark_expiring();
+        assert_eq!(s.read(&c), Err(missing()));
+        c.renew = false;
+        s.read(&c).unwrap();
         s.restore(s.capture().image());
-        s.apply(&batch, false, &mut vec![]).unwrap();
-        assert!(s.leases[&1].keys.contains(&vec![1]));
-        assert_eq!(s.select(&[1], &[], s.rev).len(), 1);
-        assert!(!s.leases.contains_key(&2));
-        assert!(s.select(&[2], &[], s.rev).is_empty());
-        batch.expected_gen.clear();
-        s.apply(&batch, true, &mut vec![]).unwrap();
-        assert!(s.select(&[1], &[], s.rev).is_empty());
+        assert!(!s.leases[&1].is_expiring());
     }
 
     #[test]

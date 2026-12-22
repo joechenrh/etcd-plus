@@ -160,7 +160,6 @@ fn save_snapshot(
     rx
 }
 
-type Renewals = Vec<(Command, Response)>;
 type Response = oneshot::Sender<Reply>;
 enum Input {
     Raft(Box<Message>),
@@ -179,7 +178,6 @@ struct Group {
     seq: u64,
     applied: u64,
     last_snap: u64,
-    renewals: HashMap<Vec<u8>, (Instant, Renewals)>,
     pending: HashMap<Vec<u8>, (Instant, Command, Response)>,
     reads: Vec<(u64, Vec<u8>)>,
     ack: HashMap<u64, Instant>,
@@ -606,7 +604,6 @@ impl Engine {
                 seq: seq[i],
                 applied,
                 last_snap: applied,
-                renewals: HashMap::new(),
                 pending: HashMap::new(),
                 reads: vec![],
                 ack: HashMap::new(),
@@ -948,7 +945,7 @@ impl Engine {
                 }
                 if c.lookup.is_some() {
                     if c.renew {
-                        l.renew()
+                        l.extend_deadline()
                     }
                     return Ok(LeaseTimeToLiveResponse {
                         id,
@@ -1109,9 +1106,7 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
 
 impl Command {
     fn is_read(&self) -> bool {
-        self.export
-            || (self.lookup.is_some() && !self.renew)
-            || self.op.as_ref().is_some_and(RequestOp::read_only)
+        self.export || self.lookup.is_some() || self.op.as_ref().is_some_and(RequestOp::read_only)
     }
 }
 
@@ -1139,7 +1134,7 @@ impl Group {
     }
 
     fn update_membership(&mut self, e: &Arc<Engine>) {
-        self.invalidate();
+        self.invalidate_quorum();
         e.memberships.write().unwrap()[self.id as usize] = self.membership.clone();
         e.refresh_peers();
     }
@@ -1195,6 +1190,14 @@ impl Group {
     }
 
     fn invalidate(&mut self) {
+        self.invalidate_quorum();
+        self.pending.retain(|_, (_, c, _)| !c.renew);
+        for l in self.state.write().unwrap().leases.values() {
+            l.clear_expiring();
+        }
+    }
+
+    fn invalidate_quorum(&mut self) {
         self.ack.clear();
         self.state.write().unwrap().lease_until = None;
     }
@@ -1223,7 +1226,7 @@ impl Group {
         }
         let was_leader = self.leader();
         if was_leader && m.term > self.node.raft.term {
-            self.invalidate()
+            self.invalidate_quorum()
         }
         let response = matches!(kind, MsgAppendResponse | MsgHeartbeatResponse);
         let request = matches!(kind, MsgAppend | MsgHeartbeat);
@@ -1323,8 +1326,6 @@ impl Group {
             self.node.tick();
         }
         self.update_leader(e);
-        self.renewals
-            .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(4));
         self.pending
             .retain(|_, (t, _, _)| t.elapsed() < Duration::from_secs(4));
         if !self.leader() {
@@ -1335,26 +1336,31 @@ impl Group {
         }
         if self.term != self.node.raft.term {
             self.term = self.node.raft.term;
-            for l in self.state.read().unwrap().leases.values() {
+            for l in self.state.write().unwrap().leases.values() {
+                l.clear_expiring();
                 l.extend_deadline()
             }
         }
         self.publish(e);
-        let expected_gen: HashMap<_, _> = self
-            .state
-            .read()
-            .unwrap()
-            .leases
-            .iter()
-            .filter(|(_, l)| l.remaining() == 0)
-            .map(|(&id, l)| (id, l.generation()))
-            .collect();
-        if !expected_gen.is_empty() {
+        let expired = |l: &Lease| l.remaining() == 0 && !l.is_expiring();
+        if !self.state.read().unwrap().leases.values().any(expired) {
+            return;
+        }
+        let mut revoke = vec![];
+        {
+            let state = self.state.write().unwrap();
+            for (&id, l) in &state.leases {
+                if expired(l) {
+                    l.mark_expiring();
+                    revoke.push(id);
+                }
+            }
+        }
+        if !revoke.is_empty() {
             self.request(
                 e,
                 Command {
-                    revoke: expected_gen.keys().copied().collect(),
-                    expected_gen,
+                    revoke,
                     ..Default::default()
                 },
                 oneshot::channel().0,
@@ -1445,11 +1451,6 @@ impl Group {
                 pending.as_ref().is_some_and(|(_, _, tx)| !tx.is_closed()),
                 &mut dispatches,
             );
-            if let Some((_, waiters)) = self.renewals.remove(&ent.context) {
-                for (lookup, tx) in waiters {
-                    let _ = tx.send(state.read(&lookup));
-                }
-            }
             if !c.grants.is_empty() || !c.revoke.is_empty() {
                 let mut g = e.grants.lock().unwrap();
                 let mut bound = e.bound.write().unwrap();
@@ -1669,7 +1670,6 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 break;
             }
         }
-        let mut renewals: HashMap<usize, Renewals> = HashMap::new();
         let mut revokes: HashMap<usize, (Vec<i64>, Vec<Response>)> = HashMap::new();
         for (i, msg) in batch {
             let slot = i / e.workers.len();
@@ -1684,29 +1684,12 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 Input::Raft(m) => {
                     g.step(&e, *m);
                 }
-                Input::Call(c, tx) if g.leader() && c.renew => {
-                    renewals.entry(slot).or_default().push((*c, tx))
-                }
                 Input::Call(c, tx) if g.leader() && !c.revoke.is_empty() => {
                     let (ids, waiters) = revokes.entry(slot).or_default();
                     ids.extend(c.revoke);
                     waiters.push(tx)
                 }
                 Input::Call(c, tx) => g.request(&e, *c, tx),
-            }
-        }
-        for (slot, waiters) in renewals {
-            let g = &mut groups[slot];
-            let cmd = Command {
-                renew_ids: waiters
-                    .iter()
-                    .map(|(c, _)| c.lookup.as_ref().unwrap().id)
-                    .collect(),
-                ..Default::default()
-            };
-            let key = e.request_key();
-            if g.leader() && g.node.propose(key.clone(), cmd.encode_to_vec()).is_ok() {
-                g.renewals.insert(key, (Instant::now(), waiters));
             }
         }
         for (slot, (revoke, waiters)) in revokes {
@@ -1912,8 +1895,78 @@ mod tests {
         e
     }
 
+    fn keep_alive(id: i64) -> Command {
+        Command {
+            lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
+            renew: true,
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn batches_bound_renewals() {
+    async fn tick_fences_expiration_until_step_down() {
+        let dir = std::env::temp_dir().join(format!("expire-{}", std::process::id()));
+        let e = single_node(&dir).await;
+        let mut g = Group {
+            startup_quiet_until: None,
+            id: 0,
+            node: RawNode::new(
+                &raft::Config {
+                    id: 1,
+                    ..Default::default()
+                },
+                MemStorage::new_with_conf_state((vec![1], vec![])),
+                &slog::Logger::root(slog::Discard, slog::o!()),
+            )
+            .unwrap(),
+            state: Arc::new(RwLock::new(Shard::new(0))),
+            seq: 0,
+            applied: 0,
+            last_snap: 0,
+            pending: HashMap::new(),
+            reads: vec![],
+            ack: HashMap::new(),
+            snapshotting: None,
+            cached: None,
+            term: 0,
+            membership: e.memberships.read().unwrap()[0].clone(),
+        };
+        for id in [1, 2] {
+            g.state.write().unwrap().leases.insert(id, Lease::new(1));
+        }
+        let state = g.state.clone();
+        let wait_for_expiry = async || {
+            while state.read().unwrap().leases[&2].remaining() > 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        wait_for_expiry().await;
+        g.state.write().unwrap().leases[&2].mark_expiring();
+        g.node.campaign().unwrap();
+        g.tick(&e);
+        assert!(g.state.read().unwrap().leases[&2].remaining() > 0);
+        assert!(!g.state.read().unwrap().leases[&2].is_expiring());
+
+        wait_for_expiry().await;
+        let before = g.node.raft.raft_log.last_index();
+        g.state.read().unwrap().read(&keep_alive(1)).unwrap();
+        g.tick(&e);
+        g.tick(&e);
+        assert_eq!(g.node.raft.raft_log.last_index(), before + 1);
+        assert_eq!(g.pending.values().next().unwrap().1.revoke, [2]);
+        assert_eq!(g.state.read().unwrap().read(&keep_alive(2)), Err(missing()));
+        let (tx, rx) = oneshot::channel();
+        g.request(&e, keep_alive(1), tx);
+        assert_eq!(g.node.raft.raft_log.last_index(), before + 1);
+        g.node.raft.become_follower(g.term + 1, 0);
+        g.invalidate();
+        assert!(rx.await.is_err());
+        assert!(!g.state.read().unwrap().leases[&2].is_expiring());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bound_renewals_do_not_advance_raft() {
         let dir = std::env::temp_dir().join(format!("renew-{}", std::process::id()));
         let e = single_node(&dir).await;
         for id in [7, 8] {
@@ -1930,23 +1983,29 @@ mod tests {
             .unwrap();
         }
         let before = e.states[0].read().unwrap().applied;
-        let renew = |id| {
+        let renew = |id| e.lease(keep_alive(id), false);
+        let (a, b) = tokio::join!(renew(7), renew(8));
+        let (tx, rx) = oneshot::channel();
+        e.send(0, Input::Call(Box::new(keep_alive(7)), tx));
+        rx.await.unwrap().unwrap();
+        assert_eq!(e.states[0].read().unwrap().applied, before);
+        for (id, r) in [(7, a), (8, b)] {
+            let ttl = LeaseTimeToLiveResponse::decode(r.unwrap().as_slice()).unwrap();
+            assert_eq!((ttl.id, ttl.ttl), (id, 60));
+        }
+        e.grant(LeaseGrantRequest { id: 9, ttl: 60 }).unwrap();
+        renew(9).await.unwrap();
+        for id in [7, 9] {
             e.lease(
                 Command {
-                    lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
-                    renew: true,
+                    revoke: vec![id],
                     ..Default::default()
                 },
                 false,
             )
-        };
-        let (a, b) = tokio::join!(renew(7), renew(8));
-        let state = e.states[0].read().unwrap();
-        assert_eq!(state.applied, before + 1);
-        for (id, r) in [(7, a), (8, b)] {
-            let ttl = LeaseTimeToLiveResponse::decode(r.unwrap().as_slice()).unwrap();
-            assert_eq!((ttl.id, ttl.ttl), (id, 60));
-            assert_eq!(state.leases[&id].generation(), 2);
+            .await
+            .unwrap();
+            assert_eq!(renew(id).await, Err(missing()));
         }
         fs::remove_dir_all(dir).unwrap();
     }
