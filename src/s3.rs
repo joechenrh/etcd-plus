@@ -1,18 +1,14 @@
-use http::Uri;
-use ring::{digest, hmac};
-use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
-use std::{
-    fmt::Write,
-    io,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+use bytes::Bytes;
+use object_store::{
+    aws::{AmazonS3Builder, AwsAuthorizer, AwsCredentialProvider},
+    client::{HttpClient, HttpConnector, HttpRequestBody, ReqwestConnector},
+    path::Path,
+    ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-    time::timeout,
-};
-use tokio_rustls::TlsConnector;
+use std::{io, sync::Arc, time::Duration};
+use url::Url;
+
+const MULTIPART_THRESHOLD: usize = 8 << 20;
 
 #[derive(Clone, Debug)]
 pub struct S3Config {
@@ -27,210 +23,206 @@ pub struct S3Config {
 
 #[derive(Clone)]
 pub struct S3Client {
-    cfg: S3Config,
-    authority: String,
-    host: String,
-    port: u16,
-    tls: Option<(TlsConnector, ServerName<'static>)>,
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    bucket_url: String,
+    region: String,
+    credentials: AwsCredentialProvider,
+    http: HttpClient,
 }
 
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+// from_env treats exported empty strings as static credentials. In that case
+// load the remaining AWS settings without masking web identity or IMDS.
+fn aws_builder() -> AmazonS3Builder {
+    if ![
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|v| v.is_empty()))
+    {
+        return AmazonS3Builder::from_env();
+    }
+    let mut builder = AmazonS3Builder::new();
+    for (key, value) in std::env::vars_os() {
+        if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
+            if key.starts_with("AWS_") && !value.is_empty() {
+                if let Ok(key) = key.to_ascii_lowercase().parse() {
+                    builder = builder.with_config(key, value);
+                }
+            }
+        }
+    }
+    builder
 }
 
 impl S3Client {
-    pub fn new(mut cfg: S3Config) -> io::Result<Self> {
-        let uri = cfg.endpoint.parse::<Uri>().map_err(io::Error::other)?;
-        let https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
-            _ => return Err(invalid("expected an HTTP or HTTPS S3 endpoint")),
-        };
-        let authority = uri.authority().ok_or_else(|| invalid("missing S3 host"))?;
-        let host = authority.host();
-        let port = match authority.as_str().strip_prefix(host) {
-            Some("") => {
-                if https {
-                    443
-                } else {
-                    80
-                }
-            }
-            Some(rest) if rest.starts_with(':') => rest[1..].parse().map_err(io::Error::other)?,
-            _ => return Err(invalid("invalid S3 authority")),
-        };
-        if host.is_empty()
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || cfg.endpoint.contains('#')
+    pub fn new(cfg: S3Config) -> io::Result<Self> {
+        let endpoint = Url::parse(&cfg.endpoint).map_err(io::Error::other)?;
+        if !matches!(endpoint.scheme(), "http" | "https")
+            || !endpoint.has_host()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.path() != "/"
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
         {
             return Err(invalid(
-                "expected an S3 endpoint with only scheme, host and optional port",
+                "expected an HTTP or HTTPS S3 endpoint with host and optional port",
             ));
         }
         if cfg.bucket.is_empty()
-            || cfg.bucket.contains('/')
+            || matches!(cfg.bucket.as_str(), "." | "..")
+            || !cfg
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             || cfg.region.is_empty()
-            || cfg.access_key.is_empty()
-            || cfg.secret_key.is_empty()
-            || [&cfg.region, &cfg.access_key]
+            || !cfg
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(invalid("invalid S3 bucket or region"));
+        }
+        if cfg.access_key.is_empty() != cfg.secret_key.is_empty() {
+            return Err(invalid(
+                "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be supplied together",
+            ));
+        }
+        let allow_http = endpoint.scheme() == "http";
+        let options = ClientOptions::new()
+            .with_allow_http(allow_http)
+            .with_allow_http2()
+            .with_timeout(Duration::from_secs(30))
+            .with_connect_timeout(Duration::from_secs(10));
+        let http = ReqwestConnector::default()
+            .connect(&options)
+            .map_err(io::Error::other)?;
+        let mut builder = aws_builder()
+            .with_bucket_name(&cfg.bucket)
+            .with_region(&cfg.region)
+            .with_endpoint(endpoint.as_str().trim_end_matches('/'))
+            .with_virtual_hosted_style_request(false)
+            .with_client_options(options)
+            .with_allow_http(allow_http)
+            .with_retry(RetryConfig {
+                max_retries: 5,
+                retry_timeout: Duration::from_secs(30),
+                ..Default::default()
+            });
+        if !cfg.access_key.is_empty() {
+            if [&cfg.access_key]
                 .into_iter()
                 .chain(cfg.session_token.iter())
                 .any(|v| v.bytes().any(|b| !b.is_ascii_graphic()))
-        {
-            return Err(invalid("invalid S3 bucket, region or credentials"));
-        }
-        cfg.prefix = cfg.prefix.trim_matches('/').to_owned();
-        let host = host.trim_matches(['[', ']']).to_owned();
-        let tls = if https {
-            let name = ServerName::try_from(host.clone()).map_err(io::Error::other)?;
-            let mut roots = RootCertStore::empty();
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            if roots.is_empty() {
-                return Err(io::Error::other("no S3 trust roots"));
-            }
-            let config = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Some((TlsConnector::from(Arc::new(config)), name))
-        } else {
-            None
-        };
-        Ok(Self {
-            cfg,
-            authority: authority.to_string(),
-            host,
-            port,
-            tls,
-        })
-    }
-
-    fn path(&self, key: Option<&str>) -> String {
-        let mut path = format!("/{}", self.cfg.bucket);
-        if let Some(key) = key {
-            if !self.cfg.prefix.is_empty() {
-                write!(path, "/{}", self.cfg.prefix).unwrap();
-            }
-            write!(path, "/{key}").unwrap();
-        }
-        let mut encoded = String::new();
-        for b in path.bytes() {
-            if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
-                encoded.push(b as char);
-            } else {
-                write!(encoded, "%{b:02X}").unwrap();
-            }
-        }
-        encoded
-    }
-
-    async fn request(
-        &self,
-        method: &str,
-        key: Option<&str>,
-        body: &[u8],
-        range: Option<String>,
-    ) -> io::Result<Response> {
-        let path = self.path(key);
-        let now = timestamp(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_secs(),
-        );
-        let hash = sha256(body);
-        let headers = self.headers(&now, &hash, range.as_deref());
-        let canonical = headers.canonical(method, &path, &hash);
-        let scope = format!("{}/{}/s3/aws4_request", &now[..8], self.cfg.region);
-        let signature = self.authorization(
-            &headers.names,
-            &scope,
-            &string_to_sign(&now, &scope, &canonical),
-        );
-        let request = format!("{method} {path} HTTP/1.1\r\n{}Authorization: {signature}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", headers.lines.replace('\n', "\r\n"), body.len());
-        timeout(Duration::from_secs(15), async {
-            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-            let mut socket: crate::tls::Socket = match &self.tls {
-                Some((connector, name)) => Box::new(connector.connect(name.clone(), tcp).await?),
-                None => Box::new(tcp),
-            };
-            socket.write_all(request.as_bytes()).await?;
-            socket.write_all(body).await?;
-            socket.flush().await?;
-            read_response(BufReader::new(socket)).await
-        })
-        .await?
-    }
-
-    fn headers(&self, now: &str, hash: &str, range: Option<&str>) -> Headers {
-        let mut lines = String::new();
-        let mut names = String::new();
-        for (name, value) in [
-            ("host", Some(self.authority.as_str())),
-            ("range", range),
-            ("x-amz-content-sha256", Some(hash)),
-            ("x-amz-date", Some(now)),
-            ("x-amz-security-token", self.cfg.session_token.as_deref()),
-        ] {
-            if let Some(value) = value {
-                writeln!(lines, "{name}:{value}").unwrap();
-                if !names.is_empty() {
-                    names.push(';');
-                }
-                names.push_str(name);
-            }
-        }
-        Headers { lines, names }
-    }
-
-    fn authorization(&self, names: &str, scope: &str, to_sign: &str) -> String {
-        let mut key = hmac::Key::new(
-            hmac::HMAC_SHA256,
-            format!("AWS4{}", self.cfg.secret_key).as_bytes(),
-        );
-        for part in scope.split('/') {
-            key = hmac::Key::new(
-                hmac::HMAC_SHA256,
-                hmac::sign(&key, part.as_bytes()).as_ref(),
-            );
-        }
-        let signature = hex(hmac::sign(&key, to_sign.as_bytes()).as_ref());
-        format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
-            self.cfg.access_key
-        )
-    }
-
-    pub async fn ensure_bucket(&self) -> io::Result<()> {
-        let response = self.request("PUT", None, &[], None).await?;
-        match response.status {
-            200 | 204 => Ok(()),
-            409 if matches!(
-                response.code(),
-                Some("BucketAlreadyOwnedByYou" | "BucketAlreadyExists")
-            ) =>
             {
-                Ok(())
+                return Err(invalid("invalid S3 credentials"));
             }
-            _ => Err(response.error()),
+            builder = builder
+                .with_access_key_id(cfg.access_key)
+                .with_secret_access_key(cfg.secret_key);
+            if let Some(token) = cfg.session_token {
+                builder = builder.with_token(token);
+            }
         }
+        let store = builder.build().map_err(io::Error::other)?;
+        Ok(Self {
+            credentials: store.credentials().clone(),
+            store: Arc::new(store),
+            prefix: cfg.prefix.trim_matches('/').to_owned(),
+            bucket_url: format!("{endpoint}{}", cfg.bucket),
+            region: cfg.region,
+            http,
+        })
+    }
+
+    // CreateBucket is outside the ObjectStore API. Use the store's rotating
+    // credentials and signer for this bucket-level request.
+    pub async fn ensure_bucket(&self) -> io::Result<()> {
+        let body = if self.region == "us-east-1" {
+            HttpRequestBody::empty()
+        } else {
+            format!(r#"<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>"#, self.region).into()
+        };
+        let mut request = http::Request::put(&self.bucket_url)
+            .body(body)
+            .map_err(io::Error::other)?;
+        let credentials = self
+            .credentials
+            .get_credential()
+            .await
+            .map_err(io::Error::other)?;
+        AwsAuthorizer::new(&credentials, "s3", &self.region)
+            .try_authorize(&mut request, None)
+            .map_err(io::Error::other)?;
+        let response = self.http.execute(request).await.map_err(io::Error::other)?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .bytes()
+            .await
+            .map_err(io::Error::other)?;
+        let body = String::from_utf8_lossy(&bytes);
+        if matches!(status.as_u16(), 200 | 204)
+            || (status == 409
+                && (body.contains("<Code>BucketAlreadyOwnedByYou</Code>")
+                    || body.contains("<Code>BucketAlreadyExists</Code>")))
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "S3 CreateBucket failed ({status}): {body}"
+        )))
+    }
+
+    fn path(&self, key: &str) -> io::Result<Path> {
+        Path::parse(format!("{}/{key}", self.prefix)).map_err(io::Error::other)
     }
 
     pub async fn put_object(&self, key: &str, body: &[u8]) -> io::Result<()> {
-        let response = self.request("PUT", Some(key), body, None).await?;
-        match response.status {
-            200 | 204 => Ok(()),
-            _ => Err(response.error()),
+        let path = self.path(key)?;
+        if body.len() <= MULTIPART_THRESHOLD {
+            self.store
+                .put(&path, PutPayload::from(Bytes::copy_from_slice(body)))
+                .await
+                .map_err(io::Error::other)?;
+            return Ok(());
         }
+        let mut upload = self
+            .store
+            .put_multipart(&path)
+            .await
+            .map_err(io::Error::other)?;
+        let result = async {
+            for chunk in body.chunks(MULTIPART_THRESHOLD) {
+                upload
+                    .put_part(Bytes::copy_from_slice(chunk).into())
+                    .await?;
+            }
+            upload.complete().await
+        }
+        .await;
+        if let Err(err) = result {
+            let _ = upload.abort().await;
+            return Err(io::Error::other(err));
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
     pub async fn get_object(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let response = self.request("GET", Some(key), &[], None).await?;
-        match response.status {
-            200 => Ok(Some(response.body)),
-            404 => Ok(None),
-            _ => Err(response.error()),
+        match self.store.get(&self.path(key)?).await {
+            Ok(result) => Ok(Some(
+                result.bytes().await.map_err(io::Error::other)?.to_vec(),
+            )),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(err) => Err(io::Error::other(err)),
         }
     }
 
@@ -239,297 +231,98 @@ impl S3Client {
             return Ok(Vec::new());
         }
         let end = offset
-            .checked_add(len - 1)
+            .checked_add(len)
             .ok_or_else(|| invalid("S3 range overflow"))?;
-        let response = self
-            .request("GET", Some(key), &[], Some(format!("bytes={offset}-{end}")))
-            .await?;
-        match response.status {
-            200 | 206 if response.body.len() as u64 == len => Ok(response.body),
-            200 | 206 => Err(invalid("unexpected S3 range length")),
-            _ => Err(response.error()),
+        let bytes = self
+            .store
+            .get_range(&self.path(key)?, offset..end)
+            .await
+            .map_err(io::Error::other)?;
+        if bytes.len() as u64 != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incorrect S3 range length",
+            ));
         }
+        Ok(bytes.to_vec())
     }
 }
 
-struct Headers {
-    lines: String,
-    names: String,
-}
-
-impl Headers {
-    fn canonical(&self, method: &str, path: &str, hash: &str) -> String {
-        format!("{method}\n{path}\n\n{}\n{}\n{hash}", self.lines, self.names)
-    }
-}
-
-fn string_to_sign(now: &str, scope: &str, canonical: &str) -> String {
-    format!(
-        "AWS4-HMAC-SHA256\n{now}\n{scope}\n{}",
-        sha256(canonical.as_bytes())
-    )
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(out, "{b:02x}").unwrap();
-    }
-    out
-}
-
-fn sha256(data: &[u8]) -> String {
-    hex(digest::digest(&digest::SHA256, data).as_ref())
-}
-
-fn timestamp(seconds: u64) -> String {
-    // Hinnant's civil_from_days uses March-based years in 400-year eras.
-    let days = seconds / 86400 + 719468;
-    let day = days % 146097;
-    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
-    let doy = day - (365 * year + year / 4 - year / 100);
-    let m = (5 * doy + 2) / 153;
-    let d = doy - (153 * m + 2) / 5 + 1;
-    let y = days / 146097 * 400 + year + u64::from(m >= 10);
-    let month = (m + 2) % 12 + 1;
-    format!(
-        "{y:04}{month:02}{d:02}T{:02}{:02}{:02}Z",
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
-
-struct Response {
-    status: u16,
-    body: Vec<u8>,
-}
-
-impl Response {
-    fn code(&self) -> Option<&str> {
-        let xml = std::str::from_utf8(&self.body).ok()?;
-        Some(xml.split_once("<Code>")?.1.split_once("</Code>")?.0)
-    }
-
-    fn error(&self) -> io::Error {
-        io::Error::other(format!(
-            "S3 HTTP {} {}",
-            self.status,
-            self.code().unwrap_or("unknown error")
-        ))
-    }
-}
-
-async fn line(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result<String> {
-    let mut value = String::new();
-    reader.take(16384).read_line(&mut value).await?;
-    if !value.ends_with("\r\n") {
-        return Err(invalid("invalid or truncated HTTP line"));
-    }
-    value.truncate(value.len() - 2);
-    Ok(value)
-}
-
-async fn read_bytes(
-    reader: &mut (impl AsyncRead + Unpin),
-    body: &mut Vec<u8>,
-    len: u64,
-) -> io::Result<()> {
-    if reader.take(len).read_to_end(body).await? as u64 != len {
-        return Err(invalid("truncated HTTP body"));
-    }
-    Ok(())
-}
-
-async fn read_response(mut reader: BufReader<impl AsyncRead + Unpin>) -> io::Result<Response> {
-    let status = line(&mut reader)
-        .await?
-        .split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| invalid("invalid HTTP status"))?;
-    let mut length = None;
-    let mut chunked = false;
-    loop {
-        let header = line(&mut reader).await?;
-        if header.is_empty() {
-            break;
-        }
-        let (name, value) = header
-            .split_once(':')
-            .ok_or_else(|| invalid("invalid HTTP header"))?;
-        if name.eq_ignore_ascii_case("content-length") {
-            length = Some(value.trim().parse().map_err(io::Error::other)?);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if !value.trim().eq_ignore_ascii_case("chunked") {
-                return Err(invalid("unsupported transfer encoding"));
-            }
-            chunked = true;
-        }
-    }
-    let mut body = Vec::new();
-    if status == 204 {
-        return Ok(Response { status, body });
-    }
-    if chunked {
-        loop {
-            let size = line(&mut reader).await?;
-            let len = u64::from_str_radix(size.split(';').next().unwrap().trim(), 16)
-                .map_err(io::Error::other)?;
-            if len == 0 {
-                while !line(&mut reader).await?.is_empty() {}
-                break;
-            }
-            read_bytes(&mut reader, &mut body, len).await?;
-            if !line(&mut reader).await?.is_empty() {
-                return Err(invalid("invalid chunk terminator"));
-            }
-        }
-    } else if let Some(len) = length {
-        read_bytes(&mut reader, &mut body, len).await?;
-    } else {
-        reader.read_to_end(&mut body).await?;
-    }
-    Ok(Response { status, body })
-}
+#[cfg(test)]
+#[path = "../tests/support/s3.rs"]
+pub(crate) mod mock_s3;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::sync::atomic::Ordering::SeqCst;
 
     fn config(endpoint: String) -> S3Config {
         S3Config {
             endpoint,
             bucket: "bucket".into(),
-            prefix: "/a b/".into(),
+            prefix: "/test prefix/".into(),
             region: "us-east-1".into(),
-            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
-            session_token: None,
+            access_key: "test".into(),
+            secret_key: "secret".into(),
+            session_token: Some("token".into()),
         }
     }
 
     #[test]
-    fn sigv4_get_object() {
-        let client = S3Client::new(config("http://examplebucket.s3.amazonaws.com".into())).unwrap();
-        let now = "20130524T000000Z";
-        let hash = sha256(b"");
-        let headers = client.headers(now, &hash, Some("bytes=0-9"));
-        let canonical = headers.canonical("GET", "/test.txt", &hash);
-        assert_eq!(
-            canonical,
-            "GET
-/test.txt
-
-host:examplebucket.s3.amazonaws.com
-range:bytes=0-9
-x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-x-amz-date:20130524T000000Z
-
-host;range;x-amz-content-sha256;x-amz-date
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let scope = "20130524/us-east-1/s3/aws4_request";
-        let to_sign = string_to_sign(now, scope, &canonical);
-        assert_eq!(
-            to_sign,
-            "AWS4-HMAC-SHA256
-20130524T000000Z
-20130524/us-east-1/s3/aws4_request
-7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
-        );
-        assert_eq!(client.authorization(&headers.names, scope, &to_sign),
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
-    }
-
-    #[test]
-    fn utc_dates() {
-        assert_eq!(timestamp(0), "19700101T000000Z");
-        assert_eq!(timestamp(1709210096), "20240229T123456Z");
+    fn configuration() {
+        let mut cfg = config("https://s3.amazonaws.com".into());
+        cfg.session_token = None;
+        cfg.access_key.clear();
+        assert!(S3Client::new(cfg.clone()).is_err());
+        cfg.secret_key.clear();
+        assert!(S3Client::new(cfg.clone()).is_ok());
+        cfg.access_key = "test".into();
+        assert!(S3Client::new(cfg.clone()).is_err());
+        cfg.access_key.clear();
+        cfg.bucket = "bad/bucket".into();
+        assert!(S3Client::new(cfg).is_err());
+        for endpoint in ["ftp://example.com", "http://", "http://example.com/path"] {
+            assert!(S3Client::new(config(endpoint.into())).is_err());
+        }
     }
 
     #[tokio::test]
-    async fn mock_s3() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut cfg = config(format!("http://{addr}"));
-        cfg.session_token = Some("token".into());
-        let client = S3Client::new(cfg).unwrap();
-        let server = tokio::spawn(async move {
-            let put = "PUT /bucket/a%20b/d/%C3%A9%2B%25";
-            let get = "GET /bucket/a%20b/d/%C3%A9%2B%25";
-            for (request, status, data, chunked, range) in [
-                ("PUT /bucket", 204, "", false, false),
-                (
-                    "PUT /bucket",
-                    409,
-                    "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>",
-                    true,
-                    false,
-                ),
-                (
-                    "PUT /bucket",
-                    409,
-                    "<Code>BucketAlreadyExists</Code>",
-                    false,
-                    false,
-                ),
-                ("PUT /bucket", 409, "<Code>Other</Code>", false, false),
-                (put, 200, "", false, false),
-                (get, 200, "abcdef", true, false),
-                ("GET /bucket/a%20b/missing", 404, "", false, false),
-                (get, 206, "bcd", false, true),
-                (get, 200, "abcdef", false, true),
-            ] {
-                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
-                assert_eq!(
-                    line(&mut stream).await.unwrap(),
-                    format!("{request} HTTP/1.1")
-                );
-                let mut headers = String::new();
-                loop {
-                    let field = line(&mut stream).await.unwrap();
-                    if field.is_empty() {
-                        break;
-                    }
-                    writeln!(headers, "{field}").unwrap();
-                }
-                assert!(headers.contains(&format!("host:{addr}\n")));
-                assert!(headers.contains("x-amz-security-token:token\n"));
-                assert_eq!(headers.contains("range:bytes=1-3\n"), range);
-                let signed_range = if range { "range;" } else { "" };
-                assert!(headers.contains(&format!("SignedHeaders=host;{signed_range}x-amz-content-sha256;x-amz-date;x-amz-security-token,")));
-                let body = if request == put { "abcdef" } else { "" };
-                assert!(headers.contains(&format!("Content-Length: {}\n", body.len())));
-                assert!(headers.contains(&format!(
-                    "x-amz-content-sha256:{}\n",
-                    sha256(body.as_bytes())
-                )));
-                let mut actual = vec![0; body.len()];
-                stream.read_exact(&mut actual).await.unwrap();
-                assert_eq!(actual, body.as_bytes());
-                let response = if chunked {
-                    format!("Transfer-Encoding: chunked\r\n\r\n2;ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n", &data[..2], data.len()-2, &data[2..])
-                } else {
-                    format!("Content-Length: {}\r\n\r\n{data}", data.len())
-                };
-                stream
-                    .write_all(format!("HTTP/1.1 {status} Mock\r\n{response}").as_bytes())
-                    .await
-                    .unwrap();
-            }
-        });
+    async fn bucket_and_objects() {
+        let (endpoint, stats) = mock_s3::start().await;
+        let client = S3Client::new(config(endpoint)).unwrap();
         client.ensure_bucket().await.unwrap();
-        client.ensure_bucket().await.unwrap();
-        client.ensure_bucket().await.unwrap();
+        for code in ["BucketAlreadyOwnedByYou", "BucketAlreadyExists"] {
+            *stats.bucket_conflict.lock().unwrap() = Some(code);
+            client.ensure_bucket().await.unwrap();
+        }
+        *stats.bucket_conflict.lock().unwrap() = Some("Other");
         assert!(client.ensure_bucket().await.is_err());
         let key = "d/é+%";
+        stats.slow_down.store(true, SeqCst);
         client.put_object(key, b"abcdef").await.unwrap();
         assert_eq!(client.get_object(key).await.unwrap().unwrap(), b"abcdef");
-        assert_eq!(client.get_object("missing").await.unwrap(), None);
         assert_eq!(client.get_range(key, 1, 3).await.unwrap(), b"bcd");
-        assert!(client.get_range(key, 1, 3).await.is_err());
-        server.await.unwrap();
+        assert_eq!(client.get_object("missing").await.unwrap(), None);
+        assert!(client.get_range(key, u64::MAX, 1).await.is_err());
+        assert!(client.get_range(key, 2, 0).await.unwrap().is_empty());
+        assert!(!stats.slow_down.load(SeqCst));
+        assert!(stats.connections.load(SeqCst) < 5);
+    }
+
+    #[tokio::test]
+    async fn multipart_boundary_and_abort() {
+        let (endpoint, stats) = mock_s3::start().await;
+        let client = S3Client::new(config(endpoint)).unwrap();
+        let mut body = vec![42; MULTIPART_THRESHOLD];
+        client.put_object("large", &body).await.unwrap();
+        assert_eq!(stats.parts.load(SeqCst), 0);
+        body.push(99);
+        client.put_object("large", &body).await.unwrap();
+        assert_eq!(stats.parts.load(SeqCst), 2);
+        assert_eq!(client.get_object("large").await.unwrap().unwrap(), body);
+        stats.fail_part.store(true, SeqCst);
+        assert!(client.put_object("failed", &body).await.is_err());
+        assert_eq!(stats.aborts.load(SeqCst), 1);
     }
 }

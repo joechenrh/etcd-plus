@@ -2570,8 +2570,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
 }
 
 #[cfg(test)]
-#[path = "../tests/support/s3.rs"]
-mod mock_s3;
+use crate::s3::mock_s3;
 
 #[cfg(test)]
 mod tests {

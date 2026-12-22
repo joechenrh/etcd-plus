@@ -71,12 +71,7 @@ fn main() {
             !endpoint.is_empty() && !bucket.is_empty(),
             "--s3-endpoint and --s3-bucket are required together"
         );
-        let credential = |name| {
-            std::env::var(name)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| panic!("{name} is required for S3"))
-        };
+        let credential = |name| std::env::var(name).unwrap_or_default();
         Some(
             s3::S3Client::new(s3::S3Config {
                 endpoint,

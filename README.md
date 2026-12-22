@@ -126,7 +126,9 @@ bin/metabackup restore -local-dir "$dir/backup" -voters 1,2,3 \
 ```
 
 ### Enable S3 Cold Tiering & Async Checkpoints
-Pass S3/MinIO flags alongside `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`) to offload idle keyspaces to packed S3 objects and asynchronously upload shard checkpoints:
+For MinIO or static AWS credentials, set both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_SESSION_TOKEN` for temporary credentials. Leave both keys unset to use the AWS credential chain in `object_store`, including IRSA or an EC2 instance role.
+
+These flags enable cold tiering and asynchronous shard checkpoints on local MinIO.
 ```bash
 --s3-endpoint http://127.0.0.1:29000 --s3-bucket etcd-plus --s3-prefix prod \
 --cold-idle-sec 300 --checkpoint-interval 5000

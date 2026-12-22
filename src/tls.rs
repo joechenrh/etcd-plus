@@ -45,7 +45,7 @@ fn load([cert, key]: &[String; 2]) -> io::Result<Arc<CertifiedKey>> {
         rustls_pemfile::certs(&mut BufReader::new(File::open(cert)?)).collect::<io::Result<_>>()?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(key)?))?
         .ok_or_else(|| io::Error::other("missing private key"))?;
-    let pair = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+    let pair = CertifiedKey::from_der(chain, key, &rustls::crypto::aws_lc_rs::default_provider())
         .map_err(io::Error::other)?;
     pair.keys_match().map_err(io::Error::other)?;
     Ok(Arc::new(pair))
