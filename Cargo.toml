@@ -15,6 +15,7 @@ raft = { version = "0.7", default-features = false, features = ["prost-codec"] }
 slog = "2"
 crc32fast = "1"
 libc = "0.2"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"

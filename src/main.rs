@@ -2,6 +2,7 @@ mod grpc;
 mod metrics;
 mod multiraft;
 mod pb;
+mod s3;
 mod shard;
 mod tls;
 mod wal;
@@ -12,6 +13,8 @@ use tokio::{
 };
 #[derive(Clone)]
 struct Config {
+    #[allow(dead_code)]
+    s3: Option<s3::S3Client>,
     join: bool,
     client_tls: tls::Tls,
     peer_tls: tls::Tls,
@@ -54,6 +57,38 @@ fn main() {
     let peer = flag("listen-peer", "127.0.0.1:23801");
     let stats = flag("stats-addr", "");
     let threads = flag("threads", "2").parse().unwrap();
+    let endpoint = flag("s3-endpoint", "");
+    let bucket = flag("s3-bucket", "");
+    let prefix = flag("s3-prefix", "");
+    let region = flag("s3-region", "us-east-1");
+    let s3 = if endpoint.is_empty() && bucket.is_empty() {
+        None
+    } else {
+        assert!(
+            !endpoint.is_empty() && !bucket.is_empty(),
+            "--s3-endpoint and --s3-bucket are required together"
+        );
+        let credential = |name| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| panic!("{name} is required for S3"))
+        };
+        Some(
+            s3::S3Client::new(s3::S3Config {
+                endpoint,
+                bucket,
+                prefix,
+                region,
+                access_key: credential("AWS_ACCESS_KEY_ID"),
+                secret_key: credential("AWS_SECRET_ACCESS_KEY"),
+                session_token: std::env::var("AWS_SESSION_TOKEN")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            })
+            .expect("invalid S3 configuration"),
+        )
+    };
     let mut tls = |prefix: &str| {
         tls::Tls::new(
             prefix,
@@ -69,6 +104,7 @@ fn main() {
     };
     let stats_tls = tls("stats");
     let cfg = Config {
+        s3,
         client_tls: tls("client"),
         peer_tls: tls("peer"),
         join: flag("join", "false").parse().unwrap(),

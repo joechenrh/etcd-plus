@@ -2095,6 +2095,7 @@ mod tests {
             join: false,
             client_tls: Default::default(),
             peer_tls: Default::default(),
+            s3: None,
         }
     }
 
@@ -2363,6 +2364,7 @@ mod tests {
                         join: false,
                         client_tls: Default::default(),
                         peer_tls: Default::default(),
+                        s3: None,
                     }),
                     l,
                 )
