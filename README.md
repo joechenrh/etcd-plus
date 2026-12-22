@@ -58,7 +58,7 @@ Every node runs the same single-process Rust binary (`etcd-plus`). Clients can c
 3. **0-RTT leader lease reads & serializable follower reads:** Leaders with fresh quorum confirmation serve linearizable reads directly from `RwLock`-guarded two-level keyspace MVCC buckets without a network `ReadIndex`; `RangeRequest.serializable` reads execute locally on followers.
 4. **Lazy lease binding & zero-WAL leader renewals:** Unattached leases live in memory with zero WAL writes; the first attaching `Put`/`Txn` binds the lease to its keyspace shard. Bound `LeaseKeepAlive` renewals run on the shard leader with zero Raft/WAL writes, serialized against leader-driven expiration via an atomic `expiring` fence.
 5. **Bounded zero-clone watch fan-out:** Committed events are shared via `Arc<Event>` and dispatched after releasing the shard write lock into bounded per-stream queues (`1,024` responses; slow consumers are closed with `ResourceExhausted`).
-6. **S3 cold tiering & async checkpoints:** Idle keyspaces without active leases are packed into immutable S3 objects and replaced by ~48-byte `ColdStub`s, rehydrated on demand via single-flight `Range GET` with CRC32 checks. Local shard snapshots asynchronously upload S3 checkpoints for clean-node `--s3-restore`.
+6. **S3 cold tiering & async checkpoints (`object_store`):** Idle keyspaces without active leases are packed into immutable S3 objects and replaced by ~48-byte `ColdStub`s, rehydrated on demand via single-flight `Range GET` bounded by `--cold-max-rehydrate` with CRC32 checks; background GC deletes dead packs and compacts packs below 25% live bytes. Shard leaders asynchronously upload shared S3 checkpoints (`checkpoints/shard-{shard}/latest.snap`) for clean-node `--s3-restore`.
 7. **Horizontal scaling & online shard rebalance:** Setting `--replication-factor` (e.g. `3` on a 6-node cluster) hosts only assigned data shards per node, persists the placement table on Shard 0 (`/admin/topology`), transparently forwards non-local shard requests across nodes, and supports online replica migration (`POST /admin/rebalance`) via `AddVoter -> catch-up -> RemoveVoter`.
 
 ---
@@ -128,12 +128,12 @@ bin/metabackup restore -local-dir "$dir/backup" -voters 1,2,3 \
 ### Enable S3 Cold Tiering & Async Checkpoints
 For MinIO or static AWS credentials, set both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_SESSION_TOKEN` for temporary credentials. Leave both keys unset to use the AWS credential chain in `object_store`, including IRSA or an EC2 instance role.
 
-These flags enable cold tiering and asynchronous shard checkpoints on local MinIO.
+These flags enable cold tiering (with bounded rehydration and automatic pack GC/compaction) and leader-only asynchronous shared shard checkpoints on local MinIO:
 ```bash
 --s3-endpoint http://127.0.0.1:29000 --s3-bucket etcd-plus --s3-prefix prod \
---cold-idle-sec 300 --checkpoint-interval 5000
+--cold-idle-sec 300 --cold-max-rehydrate 16 --checkpoint-interval 5000
 ```
-To bootstrap a replacement or clean-disk node directly from its S3 shard checkpoints, add `--s3-restore`.
+To bootstrap a replacement or clean-disk node directly from the shared S3 shard checkpoints, add `--s3-restore`.
 
 ### Scale Beyond 3 Nodes & Rebalance Shards Online
 Set `--replication-factor` (e.g. `3` on a 6-node cluster) so each node hosts Shard 0 plus only its assigned data shards while transparently forwarding non-local shard requests:
