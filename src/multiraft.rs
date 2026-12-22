@@ -157,6 +157,25 @@ fn snapshot_data(
     }
 }
 
+fn checkpoint_key(node: u64, shard: usize) -> String {
+    format!("checkpoints/node-{node}/shard-{shard}/latest.snap")
+}
+
+fn write_snapshot(dir: &std::path::Path, id: usize, bytes: &[u8]) -> io::Result<()> {
+    let path = dir.join(format!("{id}.snap"));
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::File::open(&tmp)?.sync_all()?;
+    fs::rename(tmp, path)?;
+    fs::File::open(dir)?.sync_all()
+}
+
+#[derive(Default)]
+struct Upload {
+    scheduled: AtomicU64,
+    uploaded: tokio::sync::Mutex<u64>,
+}
+
 fn save_snapshot(
     e: &Engine,
     id: u32,
@@ -167,6 +186,9 @@ fn save_snapshot(
     let disk = e.disk.clone();
     let (tx, rx) = oneshot::channel();
     let s3 = e.cfg.s3.clone();
+    let node = e.cfg.id;
+    let upload = e.uploads[id as usize].clone();
+    let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let snap = record.snap.as_mut().unwrap();
         if let Some((capture, membership)) = captured {
@@ -181,18 +203,28 @@ fn save_snapshot(
             }
         }
         let index = snap.get_metadata().index;
-        let path = dir.join(format!("{id}.snap"));
-        let tmp = path.with_extension("tmp");
-        let result = (|| -> io::Result<()> {
-            fs::write(&tmp, record.encode_to_vec())?;
-            fs::File::open(&tmp)?.sync_all()?;
-            fs::rename(tmp, path)?;
-            fs::File::open(&dir)?.sync_all()
-        })();
+        let snap_bytes = record.encode_to_vec();
+        let result = write_snapshot(&dir, id as usize, &snap_bytes);
         metrics::SNAPSHOTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
         result.unwrap();
         let _ = disk.send(Write::Checkpoint(id, record.seq));
         let _ = tx.send(Some((index, Arc::new(record.snap.unwrap().data))));
+        if let Some(s3) = s3 {
+            upload.scheduled.fetch_max(index, Ordering::Relaxed);
+            handle.spawn(async move {
+                let mut uploaded = upload.uploaded.lock().await;
+                if index <= *uploaded || index < upload.scheduled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let key = checkpoint_key(node, id as usize);
+                let result = s3.put_object(&key, &snap_bytes).await;
+                metrics::S3_CHECKPOINTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
+                match result {
+                    Ok(()) => *uploaded = index,
+                    Err(err) => eprintln!("upload {key}: {err}"),
+                }
+            });
+        }
     });
     rx
 }
@@ -269,6 +301,7 @@ struct Claim {
     claimed_at: Instant,
 }
 pub struct Engine {
+    uploads: Vec<Arc<Upload>>,
     rehydrating: Flights,
     pub cfg: Arc<Config>,
     pub states: Vec<Arc<RwLock<Shard>>>,
@@ -479,10 +512,6 @@ impl Engine {
     }
 
     async fn sweep(self: Arc<Self>, s3: S3Client) {
-        while let Err(err) = s3.ensure_bucket().await {
-            eprintln!("cold bucket unavailable: {err}");
-            sleep(Duration::from_secs(5)).await;
-        }
         let idle = self.cfg.cold_idle_sec;
         let idle_ms = i64::try_from(idle.saturating_mul(1000)).unwrap_or(i64::MAX);
         let interval = if idle == 1 {
@@ -685,6 +714,36 @@ impl Engine {
         Ok((rev, data.slice(8..)))
     }
 
+    async fn restore_checkpoints(cfg: &Config, dir: &std::path::Path) -> io::Result<()> {
+        for entry in fs::read_dir(&cfg.dir)?.chain(fs::read_dir(dir)?) {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext == "wal" || ext == "snap")
+            {
+                return Ok(());
+            }
+        }
+        let s3 = cfg.s3.as_ref().unwrap();
+        let mut restored = Vec::new();
+        for i in 0..cfg.shards {
+            let key = checkpoint_key(cfg.id, i);
+            if let Some(bytes) = s3.get_object(&key).await? {
+                if Record::decode(bytes.as_slice())?.snap.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("missing snapshot in {key}"),
+                    ));
+                }
+                restored.push((i, bytes));
+            }
+        }
+        for (i, bytes) in restored {
+            write_snapshot(dir, i, &bytes)?;
+        }
+        Ok(())
+    }
+
     async fn recover(
         cfg: Arc<Config>,
         count: usize,
@@ -719,6 +778,11 @@ impl Engine {
         let dir = cfg.dir.join("snap");
         fs::create_dir_all(&dir).unwrap();
         fs::File::open(&cfg.dir).unwrap().sync_all().unwrap();
+        if cfg.s3_restore {
+            Self::restore_checkpoints(&cfg, &dir)
+                .await
+                .expect("S3 checkpoint restore failed");
+        }
         for i in 0..n {
             let store = MemStorage::new();
             let mut s = Shard::new(cfg.retain);
@@ -856,6 +920,7 @@ impl Engine {
             next: AtomicU64::new(now() as u64 * 1000),
             grants: Mutex::default(),
             quotas: Mutex::default(),
+            uploads: (0..n).map(|_| Arc::default()).collect(),
             rehydrating: Mutex::default(),
         });
         // Replay committed configuration changes before accepting MemberList.
@@ -866,6 +931,20 @@ impl Engine {
     }
 
     pub async fn start(cfg: Arc<Config>, listener: TcpListener) -> Arc<Self> {
+        if let Some(s3) = &cfg.s3 {
+            if let Err(err) = s3.ensure_bucket().await {
+                eprintln!("S3 bucket unavailable: {err}");
+                let s3 = s3.clone();
+                tokio::spawn(async move {
+                    loop {
+                        sleep(Duration::from_secs(5)).await;
+                        if s3.ensure_bucket().await.is_ok() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
         let n = cfg.shards;
         let count = n.min(4.max(std::thread::available_parallelism().unwrap().get() * 2));
         let (e, workers) = Self::recover(cfg, count).await;
@@ -1475,6 +1554,12 @@ impl Group {
         };
         if was_leader && response && m.term == self.node.raft.term && self.membership.contains(from)
         {
+            if kind == MsgHeartbeatResponse && m.reject {
+                if let Some(progress) = self.node.raft.mut_prs().get_mut(from) {
+                    progress.matched = progress.matched.min(m.commit);
+                    progress.become_probe();
+                }
+            }
             if let Some(bytes) = &stamp {
                 let sent = e.epoch
                     + Duration::from_nanos(u64::from_be_bytes(
@@ -1489,18 +1574,26 @@ impl Group {
         if request && self.membership.members.is_empty() && self.node.raft.snap().is_none() {
             self.node.raft.pending_request_snapshot = 1;
         }
+        // After a disk wipe the leader may remember a match beyond the restored log.
+        // Reject that heartbeat's commit so the leader probes from our durable prefix.
+        let behind = kind == MsgHeartbeat && m.commit > self.node.raft.raft_log.last_index();
+        if behind {
+            m.commit = self.node.raft.raft_log.committed;
+        }
         let start = self.node.raft.msgs.len();
         let _ = self.node.step(m);
         self.update_leader(e);
         if request {
-            if let Some(bytes) = stamp {
-                for reply in self.node.raft.msgs.iter_mut().skip(start) {
-                    if reply.to == from
-                        && matches!(
-                            reply.get_msg_type(),
-                            MsgAppendResponse | MsgHeartbeatResponse
-                        )
-                    {
+            for reply in self.node.raft.msgs.iter_mut().skip(start) {
+                if reply.to != from {
+                    continue;
+                }
+                let kind = reply.get_msg_type();
+                if behind && kind == MsgHeartbeatResponse {
+                    reply.reject = true;
+                }
+                if let Some(bytes) = &stamp {
+                    if matches!(kind, MsgAppendResponse | MsgHeartbeatResponse) {
                         reply.context = bytes.clone()
                     }
                 }
@@ -1760,7 +1853,7 @@ impl Group {
                 }
             }
         }
-        if self.applied >= self.last_snap + 5000 {
+        if self.applied - self.last_snap >= e.cfg.checkpoint_interval as u64 {
             // The checkpoint skips WAL records that may also contain unapplied entries.
             // Keep that suffix so restart can replay it.
             let entries = self
@@ -2111,6 +2204,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_beyond_local_log_rejects_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let g = &mut workers[0].0[0];
+        let mut heartbeat = Message {
+            from: 2,
+            to: 1,
+            term: 1,
+            commit: 10,
+            ..Default::default()
+        };
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        g.step(&e, heartbeat);
+        let reply = g.node.raft.msgs.last().unwrap();
+        assert_eq!(reply.get_msg_type(), MessageType::MsgHeartbeatResponse);
+        assert!(reply.reject);
+        assert_eq!(reply.commit, 0);
+    }
+
+    #[tokio::test]
     async fn membership_waits_for_commit_hard_state() {
         async fn acknowledge(e: &Arc<Engine>, g: &mut Group, rx: &mut Rx<(usize, Input)>) {
             let Some((0, Input::Persisted(number))) =
@@ -2336,6 +2451,8 @@ mod tests {
             peer_tls: Default::default(),
             s3: None,
             cold_idle_sec: 0,
+            checkpoint_interval: 5000,
+            s3_restore: false,
         }
     }
 
@@ -2728,6 +2845,8 @@ mod tests {
                         peer_tls: Default::default(),
                         s3: None,
                         cold_idle_sec: 0,
+                        checkpoint_interval: 5000,
+                        s3_restore: false,
                     }),
                     l,
                 )

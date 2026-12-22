@@ -437,8 +437,9 @@ async fn mtls_rotation_and_metrics() {
     .await
     .is_err());
     let metrics = get(connect(&c.addrs[8], &client).await.unwrap(), "/metrics").await;
-    assert_eq!(metrics.matches("# TYPE ").count(), 13);
+    assert_eq!(metrics.matches("# TYPE ").count(), 14);
     for family in [
+        "s3_checkpoints_total",
         "cold_keyspaces",
         "cold_evictions_total",
         "cold_rehydrations_total",
@@ -544,12 +545,9 @@ async fn slow_watch_closes_even_when_flow_control_blocks_writes() {
 #[path = "support/s3.rs"]
 mod s3;
 
-#[tokio::test]
-async fn idle_pack_and_range_reads() {
-    let (endpoint, store) = s3::start().await;
-    let c = Cluster::new(false);
+fn s3_node(c: &Cluster, endpoint: &str, extra: &[&str]) -> Node {
     let addr = &c.addrs[0];
-    let _node = Node(
+    Node(
         Command::new(env!("CARGO_BIN_EXE_etcd-plus"))
             .current_dir(c.dir.path())
             .env("AWS_ACCESS_KEY_ID", "test")
@@ -563,16 +561,80 @@ async fn idle_pack_and_range_reads() {
                 &c.addrs[4],
                 "--stats-addr",
                 &c.addrs[8],
-                "--cold-idle-sec",
-                "1",
                 "--s3-endpoint",
-                &endpoint,
+                endpoint,
                 "--s3-bucket",
                 "bucket",
             ])
+            .args(extra)
             .spawn()
             .unwrap(),
-    );
+    )
+}
+
+#[tokio::test]
+async fn restore_s3_checkpoint_on_clean_node() {
+    let (endpoint, store) = s3::start().await;
+    let c = Cluster::new(false);
+    let addr = &c.addrs[0];
+    let node = s3_node(&c, &endpoint, &["--checkpoint-interval", "20"]);
+    // The leader's initial no-op occupies index 1.
+    let mut expected = Vec::new();
+    for i in 1..=19 {
+        let put: PutResponse = call(
+            addr,
+            "KV/Put",
+            PutRequest {
+                key: key(i),
+                value: vec![i as u8],
+                ..Default::default()
+            },
+        )
+        .await;
+        expected.push((i, put.header.unwrap().revision));
+    }
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let m = get(TcpStream::connect(&c.addrs[8]).await.unwrap(), "/metrics").await;
+            if m.contains(r#"etcd_plus_s3_checkpoints_total{result="ok"} 1"#) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(node);
+    fs::remove_dir_all(c.dir.path().join("data")).unwrap();
+    let node = s3_node(&c, &endpoint, &["--s3-restore"]);
+    for (i, rev) in expected {
+        let kv = read(addr, i).await;
+        assert_eq!(kv.key, key(i));
+        assert_eq!(kv.value, [i as u8]);
+        assert_eq!((kv.create_revision, kv.mod_revision), (rev, rev));
+    }
+    let _: PutResponse = call(
+        addr,
+        "KV/Put",
+        PutRequest {
+            key: key(1),
+            value: b"local".to_vec(),
+            ..Default::default()
+        },
+    )
+    .await;
+    drop(node);
+    let _node = s3_node(&c, &endpoint, &["--s3-restore"]);
+    assert_eq!(read(addr, 1).await.value, b"local");
+    assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn idle_pack_and_range_reads() {
+    let (endpoint, store) = s3::start().await;
+    let c = Cluster::new(false);
+    let addr = &c.addrs[0];
+    let _node = s3_node(&c, &endpoint, &["--cold-idle-sec", "1"]);
     let txn = TxnRequest {
         success: (1..=2)
             .map(|i| RequestOp {

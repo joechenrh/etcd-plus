@@ -13,6 +13,8 @@ use tokio::{
 };
 #[derive(Clone)]
 struct Config {
+    checkpoint_interval: usize,
+    s3_restore: bool,
     cold_idle_sec: u64,
     s3: Option<s3::S3Client>,
     join: bool,
@@ -41,7 +43,7 @@ fn main() {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let a = a.trim_start_matches('-');
-        if a == "join" {
+        if matches!(a, "join" | "s3-restore") {
             args.insert(a.into(), "true".into());
             continue;
         }
@@ -107,6 +109,8 @@ fn main() {
         s3,
         client_tls: tls("client"),
         peer_tls: tls("peer"),
+        checkpoint_interval: flag("checkpoint-interval", "5000").parse().unwrap(),
+        s3_restore: flag("s3-restore", "false").parse().unwrap(),
         cold_idle_sec: flag("cold-idle-sec", "0").parse().unwrap(),
         join: flag("join", "false").parse().unwrap(),
         id,
@@ -120,6 +124,14 @@ fn main() {
     assert!(
         cfg.cold_idle_sec == 0 || cfg.s3.is_some(),
         "--cold-idle-sec requires S3"
+    );
+    assert!(
+        cfg.checkpoint_interval > 0,
+        "--checkpoint-interval must be positive"
+    );
+    assert!(
+        !cfg.s3_restore || cfg.s3.is_some(),
+        "--s3-restore requires S3"
     );
     assert!(args.is_empty(), "unknown flags: {args:?}");
     assert!(

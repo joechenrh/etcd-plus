@@ -109,6 +109,7 @@ pub fn observe_rpc(path: &str, start: Instant, code: u8) {
 pub static WAL_SYNC: std::sync::LazyLock<Histogram> = std::sync::LazyLock::new(Default::default);
 pub static SEGMENTS: AtomicU64 = AtomicU64::new(0);
 pub static RECLAIMED: AtomicU64 = AtomicU64::new(0);
+pub static S3_CHECKPOINTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 pub static SNAPSHOTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 pub static CHANGES: AtomicU64 = AtomicU64::new(0);
 pub static WATCHES: AtomicU64 = AtomicU64::new(0);
@@ -139,14 +140,19 @@ pub fn render(leaders: usize) -> String {
     }
     out.push_str("# TYPE etcd_plus_wal_sync_duration_seconds histogram\n");
     WAL_SYNC.render(&mut out, "wal_sync_duration_seconds", None);
-    out.push_str("# TYPE etcd_plus_snapshots_total counter\n");
-    for (result, n) in ["ok", "error"].iter().zip(&SNAPSHOTS) {
-        writeln!(
-            out,
-            "etcd_plus_snapshots_total{{result=\"{result}\"}} {}",
-            n.load(Relaxed)
-        )
-        .unwrap();
+    for (name, counters) in [
+        ("snapshots", &SNAPSHOTS),
+        ("s3_checkpoints", &S3_CHECKPOINTS),
+    ] {
+        writeln!(out, "# TYPE etcd_plus_{name}_total counter").unwrap();
+        for (result, n) in ["ok", "error"].iter().zip(counters) {
+            writeln!(
+                out,
+                "etcd_plus_{name}_total{{result=\"{result}\"}} {}",
+                n.load(Relaxed)
+            )
+            .unwrap();
+        }
     }
     for (name, kind, value) in [
         ("cold_keyspaces", "gauge", COLD_KEYSPACES.load(Relaxed)),

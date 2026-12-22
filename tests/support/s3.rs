@@ -23,7 +23,7 @@ pub async fn start() -> (String, Arc<Store>) {
     let store = Arc::new(Store::default());
     let stats = store.clone();
     tokio::spawn(async move {
-        let mut packs = HashMap::new();
+        let mut objects = HashMap::new();
         loop {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
             let mut request = String::new();
@@ -49,24 +49,31 @@ pub async fn start() -> (String, Arc<Store>) {
             }
             let (status, data) = if method == "PUT" {
                 if path != "/bucket" {
-                    assert!(
-                        path.starts_with("/bucket/cold/node-1/shard-0/pack-")
-                            && path.ends_with(".bin")
-                    );
                     let mut data = vec![0; len];
                     stream.read_exact(&mut data).await.unwrap();
-                    assert!(packs.insert(path.to_string(), data).is_none());
+                    let previous = objects.insert(path.to_string(), data);
+                    if path != "/bucket/checkpoints/node-1/shard-0/latest.snap" {
+                        assert!(
+                            path.starts_with("/bucket/cold/node-1/shard-0/pack-")
+                                && path.ends_with(".bin")
+                        );
+                        assert!(previous.is_none());
+                    }
                     stats.puts.fetch_add(1, SeqCst);
                 }
                 (200, vec![])
             } else {
                 assert_eq!(method, "GET");
                 stats.gets.fetch_add(1, SeqCst);
-                let mut data = packs[path][range.unwrap()].to_vec();
+                let (status, mut data) = match (objects.get(path), range) {
+                    (Some(data), Some(range)) => (206, data[range].to_vec()),
+                    (Some(data), None) => (200, data.clone()),
+                    (None, _) => (404, vec![]),
+                };
                 if stats.corrupt.swap(false, SeqCst) {
                     data[0] ^= 1
                 }
-                (206, data)
+                (status, data)
             };
             stream
                 .write_all(
