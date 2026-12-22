@@ -139,6 +139,10 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
                 stats.puts.fetch_add(1, SeqCst);
                 (200, response)
             }
+            ("DELETE", "") => {
+                stats.objects.lock().unwrap().remove(path);
+                (204, vec![])
+            }
             ("GET", "") => {
                 stats.gets.fetch_add(1, SeqCst);
                 if range_get {
@@ -170,8 +174,9 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
             }
             _ => panic!("unexpected S3 request {request}"),
         };
+        let reason = if status == 204 { "No Content" } else { "OK" };
         stream.write_all(format!(
-            "HTTP/1.1 {status} OK\r\n{headers}ETag: \"test\"\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: {}\r\n\r\n",data.len()
+            "HTTP/1.1 {status} {reason}\r\n{headers}ETag: \"test\"\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: {}\r\n\r\n",data.len()
         ).as_bytes()).await.unwrap();
         stream.write_all(&data).await.unwrap();
         if range_get {

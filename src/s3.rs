@@ -106,6 +106,7 @@ impl S3Client {
             .map_err(io::Error::other)?;
         let mut builder = aws_builder()
             .with_bucket_name(&cfg.bucket)
+            .with_disable_bulk_delete(true)
             .with_region(&cfg.region)
             .with_endpoint(endpoint.as_str().trim_end_matches('/'))
             .with_virtual_hosted_style_request(false)
@@ -215,6 +216,14 @@ impl S3Client {
         Ok(())
     }
 
+    pub async fn delete_object(&self, key: &str) -> io::Result<()> {
+        let path = self.path(key)?;
+        match self.store.delete(&path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(err) => Err(io::Error::other(err)),
+        }
+    }
+
     #[allow(dead_code)]
     pub async fn get_object(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         match self.store.get(&self.path(key)?).await {
@@ -306,6 +315,9 @@ mod tests {
         assert_eq!(client.get_object("missing").await.unwrap(), None);
         assert!(client.get_range(key, u64::MAX, 1).await.is_err());
         assert!(client.get_range(key, 2, 0).await.unwrap().is_empty());
+        client.delete_object(key).await.unwrap();
+        client.delete_object(key).await.unwrap();
+        assert_eq!(client.get_object(key).await.unwrap(), None);
         assert!(!stats.slow_down.load(SeqCst));
         assert!(stats.connections.load(SeqCst) < 5);
     }

@@ -82,6 +82,7 @@ wait_metric 1 cold_keyspaces 128
 wait_metric 1 cold_evictions_total 128
 "$tmp/probe" update 127.0.0.1:29101
 wait_metric 1 cold_rehydrations_total 128
+wait_metric 1 cold_packs_deleted_total 1
 kill "${nodes[3]}"
 wait "${nodes[3]}" || true
 unset 'nodes[3]'

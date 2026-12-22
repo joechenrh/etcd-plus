@@ -421,6 +421,17 @@ impl Drop for Flight<'_> {
     }
 }
 
+struct PackMeta {
+    shard: usize,
+    total_bytes: u64,
+}
+
+#[derive(Default)]
+struct ColdPacks {
+    seq: u64,
+    packs: HashMap<Arc<str>, PackMeta>,
+}
+
 async fn fetch_bucket(s3: &S3Client, stub: &ColdStub) -> Result<Vec<u8>, Error> {
     let bytes = s3
         .get_range(&stub.object_key, stub.offset, stub.len as u64)
@@ -525,19 +536,20 @@ impl Engine {
         }
     }
 
-    async fn evict(&self, s3: &S3Client, i: usize, idle_ms: i64, seq: u64) -> io::Result<()> {
-        let targets = self.states[i]
-            .read()
-            .unwrap()
-            .collect_evictable(idle_ms, 256, 4 << 20);
-        if targets.is_empty() {
-            return Ok(());
-        }
+    async fn upload_pack<T>(
+        &self,
+        s3: &S3Client,
+        i: usize,
+        tracker: &mut ColdPacks,
+        targets: Vec<(Arc<str>, T, Vec<u8>)>,
+    ) -> io::Result<Vec<(Arc<str>, T, ColdStub)>> {
+        tracker.seq += 1;
+        let seq = tracker.seq;
         let object_key: Arc<str> =
             format!("cold/node-{}/shard-{i}/pack-{seq:016}.bin", self.cfg.id).into();
         let mut pack = vec![];
-        let mut evicted = vec![];
-        for (ks, version, bytes) in targets {
+        let mut entries = vec![];
+        for (ks, previous, bytes) in targets {
             let stub = ColdStub {
                 object_key: object_key.clone(),
                 offset: pack.len() as u64,
@@ -545,14 +557,118 @@ impl Engine {
                 crc32: crc32fast::hash(&bytes),
             };
             pack.extend(bytes);
-            evicted.push((ks, version, stub));
+            entries.push((ks, previous, stub));
         }
         s3.put_object(&object_key, &pack).await?;
+        tracker.packs.insert(
+            object_key,
+            PackMeta {
+                shard: i,
+                total_bytes: pack.len() as u64,
+            },
+        );
+        Ok(entries)
+    }
+
+    async fn evict(
+        &self,
+        s3: &S3Client,
+        i: usize,
+        idle_ms: i64,
+        tracker: &mut ColdPacks,
+    ) -> io::Result<()> {
+        let targets = self.states[i]
+            .read()
+            .unwrap()
+            .collect_evictable(idle_ms, 256, 4 << 20);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let evicted = self.upload_pack(s3, i, tracker, targets).await?;
         let mut state = self.states[i].write().unwrap();
         let count = state.commit_evictions(evicted, idle_ms) as u64;
         metrics::COLD_KEYSPACES.fetch_add(count, Ordering::Relaxed);
         metrics::COLD_EVICTIONS.fetch_add(count, Ordering::Relaxed);
         Ok(())
+    }
+
+    async fn compact_pack(
+        &self,
+        s3: &S3Client,
+        i: usize,
+        tracker: &mut ColdPacks,
+        stubs: Vec<(Arc<str>, ColdStub)>,
+    ) -> io::Result<()> {
+        let mut targets = Vec::with_capacity(stubs.len());
+        for (ks, stub) in stubs {
+            let bytes = fetch_bucket(s3, &stub)
+                .await
+                .map_err(|(_, msg)| io::Error::other(msg))?;
+            targets.push((ks, stub, bytes));
+        }
+        let replacements = self.upload_pack(s3, i, tracker, targets).await?;
+        self.states[i]
+            .write()
+            .unwrap()
+            .rewrite_cold_stubs(replacements);
+        metrics::COLD_PACKS_COMPACTED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn sweep_shard(&self, s3: &S3Client, i: usize, idle_ms: i64, tracker: &mut ColdPacks) {
+        if let Err(err) = self.evict(s3, i, idle_ms, tracker).await {
+            eprintln!("cold pack upload failed: {err}");
+        }
+        let stubs = self.states[i].read().unwrap().cold_stubs();
+        let mut live = HashMap::new();
+        for (ks, stub) in stubs {
+            let (bytes, entries) = live
+                .entry(stub.object_key.clone())
+                .or_insert_with(|| (0u64, Vec::new()));
+            *bytes += u64::from(stub.len);
+            entries.push((ks, stub));
+        }
+        let mut dead = vec![];
+        let mut sparse = vec![];
+        for (key, meta) in &tracker.packs {
+            if meta.shard != i {
+                continue;
+            }
+            match live.remove(key) {
+                None => dead.push(key.clone()),
+                Some((bytes, entries)) if bytes > 0 && bytes * 4 < meta.total_bytes => {
+                    sparse.push(entries)
+                }
+                _ => {}
+            }
+        }
+        for entries in sparse {
+            if let Err(err) = self.compact_pack(s3, i, tracker, entries).await {
+                eprintln!("cold pack compaction failed: {err}");
+            }
+        }
+        // Only this sweeper publishes stubs, always to fresh keys. Once dead,
+        // a pack can only be read by a pre-existing capture or rehydration.
+        // Revisit compacted packs on the next pass.
+        for key in dead {
+            if Arc::strong_count(&self.states[i].read().unwrap().eviction_guard) != 1
+                || self
+                    .rehydrating
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .any(|(s, _)| *s == i)
+            {
+                break;
+            }
+            match s3.delete_object(&key).await {
+                Ok(()) => {
+                    tracker.packs.remove(&key);
+                    metrics::COLD_PACKS_DELETED.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => eprintln!("cold pack deletion failed for {key}: {err}"),
+            }
+        }
     }
 
     async fn sweep(self: Arc<Self>, s3: S3Client) {
@@ -563,17 +679,17 @@ impl Engine {
         } else {
             Duration::from_secs((idle / 2).clamp(1, 30))
         };
-        let mut seq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_micros() as u64;
+        let mut tracker = ColdPacks {
+            seq: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64,
+            packs: HashMap::new(),
+        };
         loop {
             sleep(interval).await;
             for i in 0..self.states.len() {
-                seq += 1;
-                if let Err(err) = self.evict(&s3, i, idle_ms, seq).await {
-                    eprintln!("cold pack upload failed: {err}")
-                }
+                self.sweep_shard(&s3, i, idle_ms, &mut tracker).await;
             }
         }
     }
@@ -3035,13 +3151,97 @@ mod tests {
         assert!(shared.bootstrap.is_none());
     }
 
-    // Both tests assert process-wide cold gauges.
+    // Serialize tests that share process-wide cold metrics.
     static COLD_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn assert_inflight(count: usize) {
         assert!(metrics::render(0).contains(&format!(
             "# TYPE etcd_plus_cold_rehydrate_inflight gauge\netcd_plus_cold_rehydrate_inflight {count}\n"
         )));
+    }
+
+    #[tokio::test]
+    async fn dead_pack_gc() {
+        check_pack_gc(5).await;
+    }
+
+    #[tokio::test]
+    async fn sparse_pack_compaction() {
+        check_pack_gc(4).await;
+    }
+
+    async fn check_pack_gc(read_count: u8) {
+        let _lock = COLD_TEST.lock().await;
+        let (endpoint, _store) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let e = single_node(dir.path(), Some(s3.clone())).await;
+        let mut tracker = ColdPacks::default();
+        let deleted = metrics::COLD_PACKS_DELETED.load(Ordering::Relaxed);
+        let compacted = metrics::COLD_PACKS_COMPACTED.load(Ordering::Relaxed);
+        let key = |i| format!("/keyspaces/tidb/{i}/x").into_bytes();
+        for i in 1..=5 {
+            e.execute(RequestOp {
+                request_put: Some(PutRequest {
+                    key: key(i),
+                    value: vec![i; 128],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        e.sweep_shard(&s3, 0, 0, &mut tracker).await;
+        assert_eq!(tracker.packs.len(), 1);
+        let old = tracker.packs.keys().next().unwrap().clone();
+        assert!(s3.get_object(&old).await.unwrap().is_some());
+        let capture = e.states[0].read().unwrap().capture();
+        let read = |i| {
+            let e = e.clone();
+            async move {
+                let bytes = e
+                    .execute(RequestOp {
+                        request_range: Some(RangeRequest {
+                            key: key(i),
+                            serializable: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let response = RangeResponse::decode(bytes.as_slice()).unwrap();
+                assert_eq!(response.kvs[0].value, vec![i; 128]);
+            }
+        };
+        for i in 1..=read_count {
+            read(i).await;
+        }
+        // Keep hot buckets resident while sweeping the original pack.
+        e.sweep_shard(&s3, 0, i64::MAX, &mut tracker).await;
+        if read_count == 4 {
+            let stubs = e.states[0].read().unwrap().cold_stubs();
+            assert_eq!(stubs.len(), 1);
+            assert_ne!(stubs[0].1.object_key, old);
+            assert_eq!(
+                metrics::COLD_PACKS_COMPACTED.load(Ordering::Relaxed),
+                compacted + 1
+            );
+            e.sweep_shard(&s3, 0, i64::MAX, &mut tracker).await;
+        }
+        assert!(s3.get_object(&old).await.unwrap().is_some());
+        drop(capture);
+        e.sweep_shard(&s3, 0, i64::MAX, &mut tracker).await;
+        assert!(s3.get_object(&old).await.unwrap().is_none());
+        assert_eq!(
+            metrics::COLD_PACKS_DELETED.load(Ordering::Relaxed),
+            deleted + 1
+        );
+        if read_count == 4 {
+            read(5).await;
+        }
+        assert!(e.states[0].read().unwrap().cold_stubs().is_empty());
     }
 
     #[tokio::test]
@@ -3066,7 +3266,8 @@ mod tests {
             .await
             .unwrap();
         }
-        e.evict(&s3, 0, 0, 1).await.unwrap();
+        let mut tracker = ColdPacks::default();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         let read = |i| {
             let e = e.clone();
             tokio::spawn(async move {
@@ -3107,7 +3308,7 @@ mod tests {
         assert_eq!(store.peak_ranges.load(Ordering::SeqCst), 2);
         assert_inflight(0);
 
-        e.evict(&s3, 0, 0, 2).await.unwrap();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         let task = read(1);
         wait_for_ranges(1).await;
         task.abort();
@@ -3154,7 +3355,8 @@ mod tests {
             .unwrap()
             .kvs
             .remove(0);
-        e.evict(&s3, 0, 0, 1).await.unwrap();
+        let mut tracker = ColdPacks::default();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         store.corrupt.store(true, Ordering::SeqCst);
         assert_eq!(e.execute(range(0)).await.unwrap_err().0, 15);
         assert_inflight(0);
@@ -3163,7 +3365,7 @@ mod tests {
         assert_eq!(a.unwrap(), first);
         assert_eq!(b.unwrap(), first);
         assert_eq!(store.gets.load(Ordering::SeqCst), 2);
-        e.evict(&s3, 0, 0, 2).await.unwrap();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         // Replicated entries can reach apply without passing through the local call path.
         let (tx, rx) = oneshot::channel();
         e.send(
@@ -3181,13 +3383,13 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        e.evict(&s3, 0, 0, 3).await.unwrap();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         let history = e.execute(range(original.mod_revision)).await.unwrap();
         assert_eq!(
             RangeResponse::decode(history.as_slice()).unwrap().kvs,
             [original]
         );
-        e.evict(&s3, 0, 0, 4).await.unwrap();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         let cas = RequestOp {
             request_txn: Some(TxnRequest {
                 compare: vec![Compare {
@@ -3202,7 +3404,7 @@ mod tests {
         };
         let result = e.execute(cas).await.unwrap();
         assert!(TxnResponse::decode(result.as_slice()).unwrap().succeeded);
-        e.evict(&s3, 0, 0, 5).await.unwrap();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         let delete = RequestOp {
             request_delete_range: Some(DeleteRangeRequest {
                 key: key.into(),
@@ -3216,7 +3418,7 @@ mod tests {
         assert_eq!(deleted.prev_kvs[0].value, [3]);
         assert_eq!(deleted.prev_kvs[0].version, 3);
         let expected = e.export(0).await.unwrap();
-        e.evict(&s3, 0, 0, 6).await.unwrap();
+        e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         let capture = e.states[0].read().unwrap().capture();
         let data = tokio::task::spawn_blocking(move || {
             encode_snapshot(capture, Membership::default(), Some(&s3))

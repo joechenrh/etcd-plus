@@ -115,6 +115,8 @@ pub static CHANGES: AtomicU64 = AtomicU64::new(0);
 pub static WATCHES: AtomicU64 = AtomicU64::new(0);
 pub static REJECTIONS: AtomicU64 = AtomicU64::new(0);
 
+pub static COLD_PACKS_DELETED: AtomicU64 = AtomicU64::new(0);
+pub static COLD_PACKS_COMPACTED: AtomicU64 = AtomicU64::new(0);
 pub static COLD_KEYSPACES: AtomicU64 = AtomicU64::new(0);
 pub static COLD_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 pub static COLD_REHYDRATE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
@@ -156,6 +158,16 @@ pub fn render(leaders: usize) -> String {
         }
     }
     for (name, kind, value) in [
+        (
+            "cold_packs_deleted_total",
+            "counter",
+            COLD_PACKS_DELETED.load(Relaxed),
+        ),
+        (
+            "cold_packs_compacted_total",
+            "counter",
+            COLD_PACKS_COMPACTED.load(Relaxed),
+        ),
         ("cold_keyspaces", "gauge", COLD_KEYSPACES.load(Relaxed)),
         (
             "cold_evictions_total",

@@ -684,6 +684,31 @@ impl Shard {
         count
     }
 
+    pub fn cold_stubs(&self) -> Vec<(Arc<str>, ColdStub)> {
+        self.buckets
+            .iter()
+            .filter_map(|(ks, b)| match &b.state {
+                BucketState::Cold(stub) => Some((ks.clone(), stub.clone())),
+                BucketState::Hot(_) => None,
+            })
+            .collect()
+    }
+
+    pub fn rewrite_cold_stubs(
+        &mut self,
+        replacements: Vec<(Arc<str>, ColdStub, ColdStub)>,
+    ) -> usize {
+        let mut count = 0;
+        for (ks, old, new) in replacements {
+            if self.is_cold(&ks, &old) {
+                let b = Arc::make_mut(&mut self.buckets).get_mut(&ks).unwrap();
+                Arc::make_mut(b).state = BucketState::Cold(new);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn is_cold(&self, ks: &str, stub: &ColdStub) -> bool {
         matches!(self.buckets.get(ks).map(|b| &b.state), Some(BucketState::Cold(cur)) if cur == stub)
     }
@@ -1266,6 +1291,7 @@ impl Shard {
     // Freeze the maps here and enumerate hot events and cold ranges off the Raft worker.
     pub fn capture(&self) -> Captured {
         Captured {
+            _eviction_guard: self.eviction_guard.clone(),
             topology: self.topology.clone(),
             intent: self.intent.clone(),
             buckets: self.buckets.clone(),
@@ -1281,6 +1307,8 @@ impl Shard {
 
     pub fn replacement(&self) -> Self {
         let mut s = Self::new(self.retain);
+        // Captures of the previous state can still be reading its packs.
+        s.eviction_guard = self.eviction_guard.clone();
         // Invalidate uploads started before this snapshot replaced the shard.
         s.version_base = self
             .buckets
@@ -1357,6 +1385,7 @@ impl Shard {
 }
 
 pub struct Captured {
+    _eviction_guard: Arc<()>,
     topology: Option<Topology>,
     intent: Option<Arc<ReconfigIntent>>,
     buckets: Buckets,
