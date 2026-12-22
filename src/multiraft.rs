@@ -8,7 +8,7 @@ use raft::{
     RawNode, StateRole, Storage,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs, io,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -63,7 +63,12 @@ struct Record {
 
 struct Disk {
     records: Vec<(u32, Record)>,
-    done: oneshot::Sender<()>,
+    done: Completion,
+}
+
+enum Completion {
+    Bootstrap(oneshot::Sender<()>),
+    Worker(Tx<(usize, Input)>, Vec<(usize, u64)>),
 }
 
 enum Write {
@@ -91,8 +96,17 @@ fn batcher(wal: &mut Wal, mut checkpoints: HashMap<u32, u64>, mut rx: Rx<Write>)
         }
         if !done.is_empty() {
             wal.sync().unwrap();
-            for tx in done {
-                let _ = tx.send(());
+            for completion in done {
+                match completion {
+                    Completion::Bootstrap(tx) => {
+                        let _ = tx.send(());
+                    }
+                    Completion::Worker(tx, ready) => {
+                        for (id, number) in ready {
+                            let _ = tx.send((id, Input::Persisted(number)));
+                        }
+                    }
+                }
             }
         }
         if gc {
@@ -106,7 +120,11 @@ async fn persist(tx: &Tx<Write>, records: Vec<(u32, Record)>) {
         return;
     }
     let (done, rx) = oneshot::channel();
-    tx.send(Write::Batch(Disk { records, done })).unwrap();
+    tx.send(Write::Batch(Disk {
+        records,
+        done: Completion::Bootstrap(done),
+    }))
+    .unwrap();
     rx.await.unwrap()
 }
 
@@ -162,6 +180,7 @@ fn save_snapshot(
 
 type Response = oneshot::Sender<Reply>;
 enum Input {
+    Persisted(u64),
     Raft(Box<Message>),
     Encoded(EncodedSnapshot),
     SnapshotSent(u64, raft::SnapshotStatus),
@@ -170,7 +189,15 @@ enum Input {
 
 const TICK: Duration = Duration::from_millis(50);
 const ELECTION_TICKS: usize = 20;
+struct PendingWrite {
+    number: u64,
+    through: u64,
+    messages: Vec<Message>,
+}
+
 struct Group {
+    persisting: VecDeque<PendingWrite>,
+    deferred: Option<(u64, Vec<Entry>)>,
     startup_quiet_until: Option<Instant>,
     id: u32,
     node: RawNode<MemStorage>,
@@ -464,9 +491,11 @@ impl Engine {
         Ok((rev, data.slice(8..)))
     }
 
-    pub async fn start(cfg: Arc<Config>, listener: TcpListener) -> Arc<Self> {
+    async fn recover(
+        cfg: Arc<Config>,
+        count: usize,
+    ) -> (Arc<Self>, Vec<(Vec<Group>, Rx<(usize, Input)>)>) {
         let n = cfg.shards;
-        let count = n.min(4.max(std::thread::available_parallelism().unwrap().get() * 2));
         let mut groups: Vec<Vec<Group>> = (0..count).map(|_| vec![]).collect();
         let mut states = vec![];
         let mut stores = vec![];
@@ -596,6 +625,8 @@ impl Engine {
             )
             .unwrap();
             groups[i % count].push(Group {
+                persisting: VecDeque::new(),
+                deferred: None,
                 startup_quiet_until: (!cfg.join && recovered)
                     .then(|| Instant::now() + TICK * ELECTION_TICKS as u32),
                 id: i as u32,
@@ -634,10 +665,17 @@ impl Engine {
         });
         // Replay committed configuration changes before accepting MemberList.
         for gs in &mut groups {
-            flush(&e, gs).await;
+            flush(&e, gs);
         }
+        (e, groups.into_iter().zip(inputs).collect())
+    }
+
+    pub async fn start(cfg: Arc<Config>, listener: TcpListener) -> Arc<Self> {
+        let n = cfg.shards;
+        let count = n.min(4.max(std::thread::available_parallelism().unwrap().get() * 2));
+        let (e, workers) = Self::recover(cfg, count).await;
         e.refresh_peers();
-        for (gs, input) in groups.into_iter().zip(inputs) {
+        for (gs, input) in workers {
             tokio::spawn(worker(e.clone(), gs, input));
         }
         let coordinator = e.clone();
@@ -1521,9 +1559,23 @@ impl Group {
         }
     }
 
-    async fn install(&mut self, e: &Arc<Engine>, s: Snapshot) {
-        if let Some(rx) = self.snapshotting.take() {
-            rx.await.unwrap();
+    fn prepare_snapshot(&mut self, e: &Arc<Engine>) -> bool {
+        if !self.persisting.is_empty() {
+            return false;
+        }
+        let s = self.node.snap().unwrap();
+        if let Some(rx) = &mut self.snapshotting {
+            match rx.try_recv() {
+                Ok((index, data)) if index == s.get_metadata().index => {
+                    self.snapshotting = None;
+                    self.install(e, s.clone(), index, data);
+                    return true;
+                }
+                // A previous checkpoint or a superseded snapshot finished.
+                Ok(_) => {}
+                Err(oneshot::error::TryRecvError::Empty) => return false,
+                Err(err) => panic!("snapshot failed: {err}"),
+            }
         }
         self.seq += 1;
         let mut h = self.node.raft.hard_state();
@@ -1534,7 +1586,11 @@ impl Group {
             snap: Some(s.clone()),
             ..Default::default()
         };
-        let (index, data) = save_snapshot(e, self.id, record, None).await.unwrap();
+        self.snapshotting = Some(save_snapshot(e, self.id, record, None));
+        false
+    }
+
+    fn install(&mut self, e: &Arc<Engine>, s: Snapshot, index: u64, data: Arc<Vec<u8>>) {
         self.applied = index;
         self.cached = Some((index, data));
         self.last_snap = self.applied;
@@ -1556,45 +1612,85 @@ impl Group {
         self.node.store().wl().apply_snapshot(s).unwrap();
     }
 
-    async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) {
-        let msgs = rd.take_messages();
-        {
+    fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Option<Record> {
+        let number = rd.number();
+        let persisted = rd.take_persisted_messages();
+        let record = if !rd.entries().is_empty() || rd.hs().is_some() {
             let mut w = self.node.store().wl();
             w.append(rd.entries()).unwrap();
             if let Some(h) = rd.hs() {
                 w.set_hardstate(h.clone())
             }
-        }
-        self.transmit(e, msgs);
-        self.transmit(e, rd.take_persisted_messages());
+            self.seq += 1;
+            Some(Record {
+                seq: self.seq,
+                hs: rd.hs().cloned(),
+                entries: rd.take_entries(),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        let messages = rd.take_messages();
+        let mut committed = rd.take_committed_entries();
         self.reads.extend(
             rd.take_read_states()
                 .into_iter()
                 .map(|r| (r.index, r.request_ctx)),
         );
-        self.apply(e, rd.take_committed_entries());
-        let mut light = self.node.advance(rd);
-        if let Some(index) = light.commit_index() {
-            self.state.write().unwrap().lead_commit_index = index;
-            self.node.store().wl().mut_hard_state().commit = index;
-            // LightReady commit advances are absent from the previously synced WAL batch.
-            if light
-                .committed_entries()
+        self.node.advance_append_async(rd);
+        self.transmit(e, messages);
+        if record.is_some() {
+            self.persisting.push_back(PendingWrite {
+                number,
+                through: number,
+                messages: persisted,
+            });
+        } else if let Some(p) = self.persisting.back_mut() {
+            // Readies without a write share the preceding sync barrier.
+            p.through = number;
+            p.messages.extend(persisted);
+        } else {
+            self.transmit(e, persisted);
+            self.node.on_persist_ready(number);
+        }
+        if let Some(p) = self.persisting.back() {
+            // Recovery replays membership only through the durable HardState commit.
+            if committed
                 .iter()
                 .any(|ent| ent.get_entry_type() == EntryType::EntryConfChange)
             {
-                self.seq += 1;
-                let record = Record {
-                    seq: self.seq,
-                    hs: Some(self.node.raft.hard_state()),
-                    ..Default::default()
-                };
-                persist(&e.disk, vec![(self.id, record)]).await;
+                self.deferred.get_or_insert_default().0 = p.number;
+            }
+            if let Some((_, entries)) = &mut self.deferred {
+                entries.append(&mut committed);
             }
         }
-        self.transmit(e, light.take_messages());
-        self.apply(e, light.take_committed_entries());
-        self.node.advance_apply();
+        self.apply(e, committed);
+        self.finish_apply(e);
+        record
+    }
+
+    fn persisted(&mut self, e: &Arc<Engine>, number: u64) {
+        while self.persisting.front().is_some_and(|p| p.number <= number) {
+            let p = self.persisting.pop_front().unwrap();
+            self.transmit(e, p.messages);
+            self.node.on_persist_ready(p.through);
+        }
+        if let Some((_, entries)) = self.deferred.take_if(|(n, _)| *n <= number) {
+            // Raft has already restored the configuration of a pending snapshot.
+            if self.node.snap().is_none() {
+                self.apply(e, entries);
+            }
+        }
+        self.finish_apply(e);
+    }
+
+    fn finish_apply(&mut self, e: &Engine) {
+        let log = &self.node.raft.raft_log;
+        if self.applied > log.applied && self.applied <= log.persisted {
+            self.node.advance_apply_to(self.applied);
+        }
         for (index, key) in std::mem::take(&mut self.reads) {
             if index > self.applied {
                 self.reads.push((index, key));
@@ -1608,46 +1704,35 @@ impl Group {
     }
 }
 
-async fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
-    loop {
-        let mut ready = vec![];
-        let mut records = vec![];
-        for g in groups.iter_mut() {
-            if !g.node.has_ready() {
-                continue;
+fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
+    let mut records = vec![];
+    let mut ready = vec![];
+    for g in groups.iter_mut() {
+        while g.node.has_ready() {
+            if g.node.snap().is_some() && !g.prepare_snapshot(e) {
+                break;
             }
-            let mut rd = g.node.ready();
-            if rd.hs().is_none() && g.leader() {
-                g.transmit(e, rd.take_messages())
+            let rd = g.node.ready();
+            let number = rd.number();
+            if let Some(record) = g.advance(e, rd) {
+                records.push((g.id, record));
+                ready.push((g.id as usize, number));
             }
-            if !rd.snapshot().is_empty() {
-                g.install(e, rd.snapshot().clone()).await
-            }
-            if !rd.entries().is_empty() || rd.hs().is_some() {
-                g.seq += 1;
-                records.push((
-                    g.id,
-                    Record {
-                        seq: g.seq,
-                        hs: rd.hs().cloned(),
-                        entries: rd.entries().clone(),
-                        snap: None,
-                        bootstrap: None,
-                    },
-                ));
-            }
-            ready.push((g, rd));
-        }
-        if ready.is_empty() {
-            break;
-        }
-        persist(&e.disk, records).await;
-        for (g, rd) in ready {
-            g.advance(e, rd).await
         }
     }
+    if let Some(&(id, _)) = ready.first() {
+        let worker = e.workers[id % e.workers.len()].clone();
+        e.disk
+            .send(Write::Batch(Disk {
+                records,
+                done: Completion::Worker(worker, ready),
+            }))
+            .unwrap();
+    }
     for g in groups {
-        g.checkpoint(e)
+        if g.node.snap().is_none() {
+            g.checkpoint(e)
+        }
     }
 }
 
@@ -1675,6 +1760,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             let slot = i / e.workers.len();
             let g = &mut groups[slot];
             match msg {
+                Input::Persisted(number) => g.persisted(&e, number),
                 Input::Encoded(data) => {
                     if data.0 == g.applied {
                         g.cached = Some(data)
@@ -1710,13 +1796,137 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 }
             });
         }
-        flush(&e, &mut groups).await;
+        flush(&e, &mut groups);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_sync_holds_follower_replies_but_allows_other_shards_to_append() {
+        use MessageType::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.shards = 2;
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        let (mut e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (disk, mut writes) = mpsc::unbounded_channel();
+        let real_disk = std::mem::replace(&mut Arc::get_mut(&mut e).unwrap().disk, disk);
+        let (raft_tx, mut replies) = mpsc::channel(8);
+        e.peers.write().unwrap().insert(
+            2,
+            PeerHandle {
+                raft_tx,
+                connected: watch::channel(true).1,
+                rpc_tx: mpsc::channel(1).0,
+                inbound: mpsc::channel(1).0,
+                task: tokio::spawn(std::future::pending()),
+            },
+        );
+        let (groups, rx) = workers.pop().unwrap();
+        let task = tokio::spawn(worker(e.clone(), groups, rx));
+        let send = |id, kind| {
+            let mut m = Message {
+                from: 2,
+                to: 1,
+                term: 1,
+                ..Default::default()
+            };
+            m.set_msg_type(kind);
+            if kind == MsgAppend {
+                m.entries.push(Entry {
+                    term: 1,
+                    index: 1,
+                    ..Default::default()
+                });
+            }
+            e.send(id, Input::Raft(Box::new(m)));
+        };
+        timeout(Duration::from_secs(3), async {
+            send(0, MsgAppend);
+            let first = writes.recv().await.unwrap();
+            send(0, MsgHeartbeat);
+            send(1, MsgAppend);
+            let second = writes.recv().await.unwrap();
+            assert!(matches!(&second, Write::Batch(d) if d.records[0].0 == 1));
+            assert!(replies.is_empty());
+            real_disk.send(first).unwrap();
+            for kind in [MsgAppendResponse, MsgHeartbeatResponse] {
+                let packet = replies.recv().await.unwrap();
+                assert_eq!(&packet.data[13..17], &0u32.to_be_bytes());
+                assert_eq!(
+                    Message::decode(&packet.data[17..]).unwrap().get_msg_type(),
+                    kind
+                );
+            }
+            assert!(replies.is_empty());
+            real_disk.send(second).unwrap();
+            let packet = replies.recv().await.unwrap();
+            assert_eq!(&packet.data[13..17], &1u32.to_be_bytes());
+        })
+        .await
+        .unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn membership_waits_for_commit_hard_state() {
+        async fn acknowledge(e: &Arc<Engine>, g: &mut Group, rx: &mut Rx<(usize, Input)>) {
+            let Some((0, Input::Persisted(number))) =
+                timeout(Duration::from_secs(3), rx.recv()).await.unwrap()
+            else {
+                panic!("expected WAL completion")
+            };
+            g.persisted(e, number);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (mut groups, mut rx) = workers.pop().unwrap();
+        let mut change = ConfChange {
+            node_id: 2,
+            ..Default::default()
+        };
+        change.set_change_type(ConfChangeType::RemoveNode);
+        let mut entry = Entry {
+            index: 1,
+            term: 1,
+            data: change.encode_to_vec(),
+            ..Default::default()
+        };
+        entry.set_entry_type(EntryType::EntryConfChange);
+        let mut append = Message {
+            from: 2,
+            to: 1,
+            term: 1,
+            entries: vec![entry],
+            ..Default::default()
+        };
+        append.set_msg_type(MessageType::MsgAppend);
+        groups[0].step(&e, append);
+        flush(&e, &mut groups);
+        acknowledge(&e, &mut groups[0], &mut rx).await;
+
+        let mut heartbeat = Message {
+            from: 2,
+            to: 1,
+            term: 1,
+            commit: 1,
+            ..Default::default()
+        };
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        groups[0].step(&e, heartbeat);
+        flush(&e, &mut groups);
+        assert!(groups[0].membership.contains(2));
+        assert_eq!(groups[0].applied, 0);
+        acknowledge(&e, &mut groups[0], &mut rx).await;
+        assert!(!groups[0].membership.contains(2));
+        assert_eq!(groups[0].applied, 1);
+    }
 
     #[tokio::test]
     async fn raft_drains_before_saturated_rpc_queue() {
@@ -1794,7 +2004,11 @@ mod tests {
                     )
                 })
                 .collect();
-            tx.send(Write::Batch(Disk { records, done })).unwrap();
+            tx.send(Write::Batch(Disk {
+                records,
+                done: Completion::Bootstrap(done),
+            }))
+            .unwrap();
             waiters.push(wait);
         }
         drop(tx);
@@ -1869,10 +2083,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    async fn single_node(dir: &std::path::Path) -> Arc<Engine> {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let cfg = Config {
+    fn node_config(dir: &std::path::Path, addr: String) -> Config {
+        Config {
             id: 1,
             dir: dir.into(),
             peers: std::collections::BTreeMap::from([(1, addr)]),
@@ -1883,7 +2095,13 @@ mod tests {
             join: false,
             client_tls: Default::default(),
             peer_tls: Default::default(),
-        };
+        }
+    }
+
+    async fn single_node(dir: &std::path::Path) -> Arc<Engine> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let cfg = node_config(dir, addr);
         let e = Engine::start(Arc::new(cfg), listener).await;
         timeout(Duration::from_secs(10), async {
             while !e.states[0].read().unwrap().has_valid_lease() {
@@ -1908,6 +2126,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("expire-{}", std::process::id()));
         let e = single_node(&dir).await;
         let mut g = Group {
+            persisting: VecDeque::new(),
+            deferred: None,
             startup_quiet_until: None,
             id: 0,
             node: RawNode::new(
