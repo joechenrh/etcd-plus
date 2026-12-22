@@ -437,8 +437,11 @@ async fn mtls_rotation_and_metrics() {
     .await
     .is_err());
     let metrics = get(connect(&c.addrs[8], &client).await.unwrap(), "/metrics").await;
-    assert_eq!(metrics.matches("# TYPE ").count(), 10);
+    assert_eq!(metrics.matches("# TYPE ").count(), 13);
     for family in [
+        "cold_keyspaces",
+        "cold_evictions_total",
+        "cold_rehydrations_total",
         "rpc_duration_seconds",
         "rpc_errors_total",
         "wal_sync_duration_seconds",
@@ -536,4 +539,73 @@ async fn slow_watch_closes_even_when_flow_control_blocks_writes() {
         .unwrap();
     assert_eq!(trailers["grpc-status"], "8");
     assert_eq!(trailers["grpc-message"], "watch queue full");
+}
+
+#[path = "support/s3.rs"]
+mod s3;
+
+#[tokio::test]
+async fn idle_pack_and_range_reads() {
+    let (endpoint, store) = s3::start().await;
+    let c = Cluster::new(false);
+    let addr = &c.addrs[0];
+    let _node = Node(
+        Command::new(env!("CARGO_BIN_EXE_etcd-plus"))
+            .current_dir(c.dir.path())
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .args([
+                "--shards",
+                "1",
+                "--listen-client",
+                addr,
+                "--listen-peer",
+                &c.addrs[4],
+                "--stats-addr",
+                &c.addrs[8],
+                "--cold-idle-sec",
+                "1",
+                "--s3-endpoint",
+                &endpoint,
+                "--s3-bucket",
+                "bucket",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let txn = TxnRequest {
+        success: (1..=2)
+            .map(|i| RequestOp {
+                request_put: Some(PutRequest {
+                    key: key(i),
+                    value: vec![i as u8],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let _: TxnResponse = call(addr, "KV/Txn", txn).await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let m = get(TcpStream::connect(&c.addrs[8]).await.unwrap(), "/metrics").await;
+            if m.contains("etcd_plus_cold_keyspaces 2") {
+                assert!(m.contains("etcd_plus_cold_evictions_total 2"));
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    let (a, b) = tokio::join!(read(addr, 1), read(addr, 1));
+    assert_eq!(a, b);
+    assert_eq!(a.value, [1]);
+    assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(read(addr, 2).await.value, [2]);
+    let m = get(TcpStream::connect(&c.addrs[8]).await.unwrap(), "/metrics").await;
+    assert!(m.contains("etcd_plus_cold_keyspaces 0"));
+    assert!(m.contains("etcd_plus_cold_rehydrations_total 2"));
 }

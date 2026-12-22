@@ -13,7 +13,7 @@ use tokio::{
 };
 #[derive(Clone)]
 struct Config {
-    #[allow(dead_code)]
+    cold_idle_sec: u64,
     s3: Option<s3::S3Client>,
     join: bool,
     client_tls: tls::Tls,
@@ -107,6 +107,7 @@ fn main() {
         s3,
         client_tls: tls("client"),
         peer_tls: tls("peer"),
+        cold_idle_sec: flag("cold-idle-sec", "0").parse().unwrap(),
         join: flag("join", "false").parse().unwrap(),
         id,
         dir: flag("data-dir", "data").into(),
@@ -116,6 +117,10 @@ fn main() {
         retain: flag("retain-revisions", "1000").parse().unwrap(),
         quota: flag("max-inflight-per-ks", "64").parse().unwrap(),
     };
+    assert!(
+        cfg.cold_idle_sec == 0 || cfg.s3.is_some(),
+        "--cold-idle-sec requires S3"
+    );
     assert!(args.is_empty(), "unknown flags: {args:?}");
     assert!(
         cfg.shards > 0

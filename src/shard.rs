@@ -61,6 +61,17 @@ pub struct Lease {
     keys: HashSet<Vec<u8>>,
 }
 
+impl Clone for Lease {
+    fn clone(&self) -> Self {
+        Self {
+            ttl: self.ttl,
+            deadline: AtomicI64::new(self.deadline.load(Ordering::Relaxed)),
+            expiring: AtomicBool::new(self.is_expiring()),
+            keys: self.keys.clone(),
+        }
+    }
+}
+
 impl Lease {
     pub fn new(ttl: i64) -> Self {
         Self {
@@ -181,12 +192,13 @@ pub struct Image {
     internal: HashMap<String, Vec<u8>>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct History {
     suffix: Vec<u8>,
     versions: Vec<Version>,
 }
 
+#[derive(Clone)]
 struct Version {
     order: usize,
     event: Arc<Event>,
@@ -219,12 +231,103 @@ impl History {
     }
 }
 
-#[derive(Default)]
-struct KsBucket {
-    keys: Vec<History>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdStub {
+    pub object_key: Arc<str>,
+    pub offset: u64,
+    pub len: u32,
+    pub crc32: u32,
+}
+
+#[derive(Clone, Message)]
+struct ColdBucket {
+    #[prost(int64, tag = "1")]
     floor: i64,
+    #[prost(message, repeated, tag = "2")]
+    events: Vec<Event>,
+    #[prost(uint64, repeated, tag = "3")]
+    orders: Vec<u64>,
+    #[prost(int64, repeated, tag = "4")]
+    revisions: Vec<i64>,
+}
+
+impl ColdBucket {
+    fn decode_for(ks: &str, bytes: &[u8]) -> Result<Self, Error> {
+        let data = Self::decode(bytes).map_err(|e| (15, e.to_string()))?;
+        if data.orders.len() != data.events.len()
+            || data
+                .events
+                .iter()
+                .any(|e| e.kv.as_ref().and_then(|kv| split(&kv.key)).map(|x| x.0) != Some(ks))
+        {
+            return Err((15, "invalid cold bucket".into()));
+        }
+        Ok(data)
+    }
+}
+
+#[derive(Clone)]
+enum BucketState {
+    Hot(Vec<History>),
+    Cold(ColdStub),
+}
+
+struct KsBucket {
+    floor: i64,
+    last_access: AtomicI64,
+    version: u64,
+    state: BucketState,
     revisions: VecDeque<i64>,
 }
+
+impl Default for KsBucket {
+    fn default() -> Self {
+        Self {
+            floor: 0,
+            last_access: AtomicI64::new(now()),
+            version: 0,
+            state: BucketState::Hot(vec![]),
+            revisions: VecDeque::new(),
+        }
+    }
+}
+
+impl Clone for KsBucket {
+    fn clone(&self) -> Self {
+        Self {
+            floor: self.floor,
+            last_access: AtomicI64::new(self.last_access.load(Ordering::Relaxed)),
+            version: self.version,
+            state: self.state.clone(),
+            revisions: self.revisions.clone(),
+        }
+    }
+}
+
+impl KsBucket {
+    fn hot(&self) -> &[History] {
+        match &self.state {
+            BucketState::Hot(keys) => keys,
+            BucketState::Cold(_) => &[],
+        }
+    }
+
+    fn mutate(&mut self) -> &mut Vec<History> {
+        self.version += 1;
+        self.last_access.store(now(), Ordering::Relaxed);
+        let BucketState::Hot(keys) = &mut self.state else {
+            unreachable!("cold mutation")
+        };
+        keys
+    }
+
+    fn idle(&self, time: i64, idle_ms: i64) -> bool {
+        time - self.last_access.load(Ordering::Relaxed) >= idle_ms
+    }
+}
+
+type Buckets = Arc<HashMap<Arc<str>, Arc<KsBucket>>>;
+type Leases = Arc<HashMap<i64, Lease>>;
 
 fn matches(k: &[u8], start: &[u8], end: &[u8]) -> bool {
     if end.is_empty() {
@@ -373,10 +476,12 @@ pub struct Shard {
     pub rev: i64,
     floor: i64,
     retain: usize,
-    buckets: HashMap<Arc<str>, KsBucket>,
-    other: BTreeMap<Vec<u8>, History>,
-    pub leases: HashMap<i64, Lease>,
-    pub intent: Option<ReconfigIntent>,
+    buckets: Buckets,
+    version_base: u64,
+    pub eviction_guard: Arc<()>,
+    other: Arc<BTreeMap<Vec<u8>, History>>,
+    pub leases: Leases,
+    pub intent: Option<Arc<ReconfigIntent>>,
     hub: WatchHub,
     changes: Vec<Arc<Event>>,
 }
@@ -390,9 +495,212 @@ impl Shard {
         }
     }
 
+    fn bucket_mut(&mut self, ks: &str) -> &mut KsBucket {
+        let base = self.version_base;
+        Arc::make_mut(
+            Arc::make_mut(&mut self.buckets)
+                .entry(ks.into())
+                .or_insert_with(|| {
+                    Arc::new(KsBucket {
+                        version: base,
+                        ..Default::default()
+                    })
+                }),
+        )
+    }
+
+    fn visit_range(&self, k: &[u8], end: &[u8], mut visit: impl FnMut(&Arc<str>, &KsBucket)) {
+        if !crate::multiraft::spans_multiple_shards(k, end) {
+            if let Some((ks, _)) = split(k) {
+                if let Some((id, b)) = self.buckets.get_key_value(ks) {
+                    visit(id, b)
+                }
+            }
+            return;
+        }
+        for (ks, b) in self.buckets.iter() {
+            let mut prefix = [ROOT, ks.as_bytes(), b"/"].concat();
+            if end != [0] && prefix.as_slice() >= end {
+                continue;
+            }
+            *prefix.last_mut().unwrap() = b'0';
+            if prefix.as_slice() > k {
+                visit(ks, b)
+            }
+        }
+    }
+
+    fn targets(
+        &self,
+        visit: impl FnOnce(&mut dyn FnMut(&Arc<str>, &KsBucket)),
+    ) -> Vec<(Arc<str>, ColdStub)> {
+        let mut targets = HashMap::new();
+        let time = now();
+        visit(&mut |ks, b| match &b.state {
+            BucketState::Cold(stub) => {
+                targets.insert(ks.clone(), stub.clone());
+            }
+            BucketState::Hot(_) => b.last_access.store(time, Ordering::Relaxed),
+        });
+        targets.into_iter().collect()
+    }
+
+    pub fn cold_targets_for_command(&self, c: &Command) -> Vec<(Arc<str>, ColdStub)> {
+        self.targets(|visit| {
+            if c.export || c.compact != 0 {
+                for (ks, b) in self.buckets.iter() {
+                    visit(ks, b)
+                }
+                return;
+            }
+            if let Some(op) = &c.op {
+                op.visit(&mut |k, end, _| self.visit_range(k, end, &mut *visit))
+            }
+            for id in &c.revoke {
+                if let Some(l) = self.leases.get(id) {
+                    for k in &l.keys {
+                        self.visit_range(k, &[], &mut *visit)
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn cold_targets_for_watch(&self, req: &WatchCreateRequest) -> Vec<(Arc<str>, ColdStub)> {
+        self.targets(|visit| {
+            if req.start_revision > 0 {
+                self.visit_range(&req.key, &req.range_end, visit)
+            }
+        })
+    }
+
+    fn leased(leases: &Leases) -> HashSet<&str> {
+        leases
+            .values()
+            .flat_map(|l| &l.keys)
+            .filter_map(|k| split(k).map(|x| x.0))
+            .collect()
+    }
+
+    pub fn collect_evictable(
+        &self,
+        idle_ms: i64,
+        max_buckets: usize,
+        max_bytes: usize,
+    ) -> Vec<(Arc<str>, u64, Vec<u8>)> {
+        if Arc::strong_count(&self.eviction_guard) > 1 {
+            return vec![];
+        }
+        let leased = Self::leased(&self.leases);
+        let time = now();
+        let mut left = max_bytes;
+        let mut out = vec![];
+        for (ks, b) in self.buckets.iter() {
+            if out.len() == max_buckets {
+                break;
+            }
+            let BucketState::Hot(keys) = &b.state else {
+                continue;
+            };
+            if !b.idle(time, idle_ms) || leased.contains(ks.as_ref()) {
+                continue;
+            }
+            if keys
+                .iter()
+                .flat_map(|h| &h.versions)
+                .map(|v| v.encoded_len())
+                .sum::<usize>()
+                > left
+            {
+                continue;
+            }
+            let mut data = ColdBucket {
+                floor: b.floor,
+                revisions: b.revisions.iter().copied().collect(),
+                ..Default::default()
+            };
+            for v in keys.iter().flat_map(|h| &h.versions) {
+                data.events.push((*v.event).clone());
+                data.orders.push(v.order as u64);
+            }
+            if data.encoded_len() > left {
+                continue;
+            }
+            let bytes = data.encode_to_vec();
+            left -= bytes.len();
+            out.push((ks.clone(), b.version, bytes))
+        }
+        out
+    }
+
+    pub fn commit_evictions(
+        &mut self,
+        evicted: Vec<(Arc<str>, u64, ColdStub)>,
+        idle_ms: i64,
+    ) -> usize {
+        if Arc::strong_count(&self.eviction_guard) > 1 {
+            return 0;
+        }
+        let leased = Self::leased(&self.leases);
+        let time = now();
+        let mut count = 0;
+        for (ks, version, stub) in evicted {
+            let Some(b) = Arc::make_mut(&mut self.buckets).get_mut(&ks) else {
+                continue;
+            };
+            if matches!(b.state, BucketState::Hot(_))
+                && b.version == version
+                && b.idle(time, idle_ms)
+                && !leased.contains(ks.as_ref())
+            {
+                let b = Arc::make_mut(b);
+                b.state = BucketState::Cold(stub);
+                b.revisions = VecDeque::new();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn is_cold(&self, ks: &str, stub: &ColdStub) -> bool {
+        matches!(self.buckets.get(ks).map(|b| &b.state), Some(BucketState::Cold(cur)) if cur == stub)
+    }
+
+    pub fn install_rehydrated(
+        &mut self,
+        ks: &str,
+        stub: &ColdStub,
+        bytes: &[u8],
+    ) -> Result<bool, Error> {
+        if !self.is_cold(ks, stub) {
+            return Ok(false);
+        }
+        let data = ColdBucket::decode_for(ks, bytes)?;
+        let mut keys = Vec::<History>::new();
+        for (event, order) in data.events.into_iter().zip(data.orders) {
+            let suffix = split(&event.kv.as_ref().unwrap().key).unwrap().1;
+            if keys.last().is_none_or(|h| h.suffix != suffix) {
+                keys.push(History {
+                    suffix: suffix.into(),
+                    versions: vec![],
+                })
+            }
+            keys.last_mut().unwrap().versions.push(Version {
+                order: order as usize,
+                event: Arc::new(event),
+            });
+        }
+        let b = self.bucket_mut(ks);
+        b.floor = data.floor;
+        b.revisions = data.revisions.into();
+        b.state = BucketState::Hot(keys);
+        b.last_access.store(now(), Ordering::Relaxed);
+        Ok(true)
+    }
+
     fn history(&mut self, k: &[u8]) -> &mut History {
         if let Some((ks, s)) = split(k) {
-            let v = &mut self.buckets.entry(ks.into()).or_default().keys;
+            let v = self.bucket_mut(ks).mutate();
             let i = v
                 .binary_search_by(|h| h.suffix.as_slice().cmp(s))
                 .unwrap_or_else(|i| {
@@ -407,14 +715,14 @@ impl Shard {
                 });
             &mut v[i]
         } else {
-            self.other.entry(k.into()).or_default()
+            Arc::make_mut(&mut self.other).entry(k.into()).or_default()
         }
     }
 
     fn all(&self) -> impl Iterator<Item = &History> {
         self.other
             .values()
-            .chain(self.buckets.values().flat_map(|b| &b.keys))
+            .chain(self.buckets.values().flat_map(|b| b.hot()))
     }
 
     fn select(&self, k: &[u8], end: &[u8], r: i64) -> Vec<KeyValue> {
@@ -423,8 +731,9 @@ impl Shard {
             let Some(b) = self.buckets.get(ks) else {
                 return vec![];
             };
-            let start = b.keys.partition_point(|h| h.suffix.as_slice() < s);
-            return b.keys[start..]
+            b.last_access.store(now(), Ordering::Relaxed);
+            let start = b.hot().partition_point(|h| h.suffix.as_slice() < s);
+            return b.hot()[start..]
                 .iter()
                 .take_while(|h| {
                     if end.is_empty() {
@@ -727,7 +1036,7 @@ impl Shard {
             if intent.version != self.intent.as_ref().map_or(1, |old| old.version + 1) {
                 return Err((14, "membership changed concurrently".into()));
             }
-            self.intent = Some(intent.clone());
+            self.intent = Some(Arc::new(intent.clone()));
             return Ok(vec![]);
         }
         if c.compact != 0 {
@@ -738,11 +1047,11 @@ impl Shard {
                 return Err(future());
             }
             self.floor = c.compact;
-            for h in self
-                .other
-                .values_mut()
-                .chain(self.buckets.values_mut().flat_map(|b| &mut b.keys))
-            {
+            for h in Arc::make_mut(&mut self.other).values_mut().chain(
+                Arc::make_mut(&mut self.buckets)
+                    .values_mut()
+                    .flat_map(|b| Arc::make_mut(b).mutate()),
+            ) {
                 h.prune(self.floor)
             }
             if !need_reply {
@@ -755,10 +1064,12 @@ impl Shard {
         }
         let mut added = vec![];
         for g in &c.grants {
-            self.leases.entry(g.id).or_insert_with(|| {
-                added.push(g.id);
-                Lease::new(g.ttl)
-            });
+            Arc::make_mut(&mut self.leases)
+                .entry(g.id)
+                .or_insert_with(|| {
+                    added.push(g.id);
+                    Lease::new(g.ttl)
+                });
         }
         let result = if let Some(op) = &c.op {
             match self.op(op, need_reply) {
@@ -779,7 +1090,7 @@ impl Shard {
                         self.history(&x.kv.as_ref().unwrap().key).versions.pop();
                     }
                     for id in added {
-                        self.leases.remove(&id);
+                        Arc::make_mut(&mut self.leases).remove(&id);
                     }
                     return Err(e);
                 }
@@ -787,7 +1098,7 @@ impl Shard {
         } else {
             let mut keys = vec![];
             for id in &c.revoke {
-                if let Some(l) = self.leases.remove(id) {
+                if let Some(l) = Arc::make_mut(&mut self.leases).remove(id) {
                     keys.extend(l.keys);
                 }
             }
@@ -812,7 +1123,7 @@ impl Shard {
                 .iter()
                 .any(|e| e.kv.as_ref().unwrap().lease == id)
             {
-                self.leases.remove(&id);
+                Arc::make_mut(&mut self.leases).remove(&id);
             }
         }
         if !self.changes.is_empty() {
@@ -824,11 +1135,11 @@ impl Shard {
                 // Update the reverse index only after the entire transaction succeeds.
                 let old = e.prev_kv.as_ref().map_or(0, |x| x.lease);
                 if old != kv.lease {
-                    if let Some(l) = self.leases.get_mut(&old) {
+                    if let Some(l) = Arc::make_mut(&mut self.leases).get_mut(&old) {
                         l.keys.remove(k);
                     }
                     if kv.lease != 0 {
-                        self.leases
+                        Arc::make_mut(&mut self.leases)
                             .get_mut(&kv.lease)
                             .unwrap()
                             .keys
@@ -837,13 +1148,15 @@ impl Shard {
                 }
                 if self.retain > 0 {
                     if let Some((ks, _)) = split(k) {
-                        let b = self.buckets.get_mut(ks).unwrap();
+                        let b =
+                            Arc::make_mut(Arc::make_mut(&mut self.buckets).get_mut(ks).unwrap());
                         if b.revisions.back() != Some(&self.rev) {
                             b.revisions.push_back(self.rev);
                             if b.revisions.len() > self.retain {
                                 b.floor = b.revisions.pop_front().unwrap();
-                                for h in &mut b.keys {
-                                    h.prune(b.floor)
+                                let floor = b.floor;
+                                for h in b.mutate() {
+                                    h.prune(floor)
                                 }
                             }
                         }
@@ -921,51 +1234,52 @@ impl Shard {
         self.hub.lengths = self.hub.prefixes.keys().map(Vec::len).collect()
     }
 
+    // Freeze the maps here and enumerate hot events and cold ranges off the Raft worker.
     pub fn capture(&self) -> Captured {
         Captured {
             intent: self.intent.clone(),
-            events: self
-                .all()
-                .flat_map(|h| &h.versions)
-                .map(|v| (v.order, v.event.clone()))
-                .collect(),
+            buckets: self.buckets.clone(),
+            other: self.other.clone(),
+            leases: self.leases.clone(),
             image: Image {
-                membership: None,
-                internal: HashMap::new(),
                 rev: self.rev,
                 floor: self.floor,
-                events: vec![],
-                leases: self
-                    .leases
-                    .iter()
-                    .map(|(&id, l)| LeaseGrantRequest { id, ttl: l.ttl })
-                    .collect(),
-                floors: HashMap::new(),
+                ..Default::default()
             },
-            floors: self
-                .buckets
-                .iter()
-                .map(|(k, b)| (k.clone(), b.floor))
-                .collect(),
         }
     }
 
     pub fn restore(&mut self, img: Image) {
         let mut s = Self::new(self.retain);
+        // Invalidate uploads started before this snapshot replaced the shard.
+        s.version_base = self
+            .buckets
+            .values()
+            .map(|b| b.version)
+            .max()
+            .unwrap_or(self.version_base)
+            + 1;
+        crate::metrics::COLD_KEYSPACES.fetch_sub(
+            self.buckets
+                .values()
+                .filter(|b| matches!(b.state, BucketState::Cold(_)))
+                .count() as u64,
+            Ordering::Relaxed,
+        );
         s.intent = img
             .internal
             .get(INTENT_KEY)
-            .map(|data| ReconfigIntent::decode(data.as_slice()).unwrap());
+            .map(|data| Arc::new(ReconfigIntent::decode(data.as_slice()).unwrap()));
         s.rev = img.rev;
         s.floor = img.floor;
         for (k, r) in img.floors {
-            s.buckets.entry(k.into()).or_default().floor = r
+            s.bucket_mut(&k).floor = r
         }
         for (order, e) in img.events.into_iter().enumerate() {
             let x = e.kv.as_ref().unwrap();
             let k = &x.key;
             if let Some((ks, _)) = split(k) {
-                let b = s.buckets.entry(ks.into()).or_default();
+                let b = s.bucket_mut(ks);
                 if x.mod_revision > b.floor && b.revisions.back() != Some(&x.mod_revision) {
                     b.revisions.push_back(x.mod_revision)
                 }
@@ -976,7 +1290,7 @@ impl Shard {
             })
         }
         for l in img.leases {
-            s.leases.insert(l.id, Lease::new(l.ttl));
+            Arc::make_mut(&mut s.leases).insert(l.id, Lease::new(l.ttl));
         }
         let mut leases = std::mem::take(&mut s.leases);
         for kv in s
@@ -984,7 +1298,7 @@ impl Shard {
             .filter_map(|h| h.get(s.rev))
             .filter(|x| x.lease != 0)
         {
-            leases
+            Arc::make_mut(&mut leases)
                 .get_mut(&kv.lease)
                 .unwrap()
                 .keys
@@ -1004,33 +1318,73 @@ impl Shard {
 }
 
 pub struct Captured {
-    intent: Option<ReconfigIntent>,
-    floors: Vec<(Arc<str>, i64)>,
-    events: Vec<(usize, Arc<Event>)>,
+    intent: Option<Arc<ReconfigIntent>>,
+    buckets: Buckets,
+    other: Arc<BTreeMap<Vec<u8>, History>>,
+    leases: Leases,
     image: Image,
 }
 
 impl Captured {
-    pub fn raft_image(mut self, membership: Membership) -> Image {
+    pub fn raft_image(
+        mut self,
+        membership: Membership,
+        load: impl FnMut(&ColdStub) -> Result<Vec<u8>, Error>,
+    ) -> Result<Image, Error> {
         self.image.membership = Some(membership);
         if let Some(intent) = self.intent.take() {
             self.image
                 .internal
                 .insert(INTENT_KEY.into(), intent.encode_to_vec());
         }
-        self.image()
+        self.resolve(load)
     }
 
-    fn image(mut self) -> Image {
-        self.events
-            .sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
-        self.image.floors = self
-            .floors
-            .into_iter()
-            .map(|(k, r)| (k.to_string(), r))
+    fn image(self) -> Image {
+        self.resolve(|_| unreachable!("export requires hot buckets"))
+            .unwrap()
+    }
+
+    fn resolve(
+        mut self,
+        mut load: impl FnMut(&ColdStub) -> Result<Vec<u8>, Error>,
+    ) -> Result<Image, Error> {
+        let mut events = vec![];
+        let mut cold = vec![];
+        for (ks, b) in self.buckets.iter() {
+            self.image.floors.insert(ks.to_string(), b.floor);
+            if let BucketState::Cold(stub) = &b.state {
+                cold.push((ks.clone(), stub.clone()))
+            }
+        }
+        for h in self
+            .other
+            .values()
+            .chain(self.buckets.values().flat_map(|b| b.hot()))
+        {
+            events.extend(h.versions.iter().map(|v| (v.order, v.event.clone())));
+        }
+        self.image.leases = self
+            .leases
+            .iter()
+            .map(|(&id, l)| LeaseGrantRequest { id, ttl: l.ttl })
             .collect();
-        self.image.events = self.events.into_iter().map(|(_, e)| (*e).clone()).collect();
-        self.image
+        drop((self.buckets, self.other, self.leases));
+        for (ks, stub) in cold {
+            let data = ColdBucket::decode_for(&ks, &load(&stub)?)?;
+            events.extend(
+                data.orders
+                    .into_iter()
+                    .zip(data.events)
+                    .map(|(order, e)| (order as usize, Arc::new(e))),
+            );
+        }
+        events.sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
+        self.image.events = events
+            .into_iter()
+            .map(|(_, e)| Arc::unwrap_or_clone(e))
+            .collect();
+        Ok(self.image)
     }
 }
 
@@ -1061,11 +1415,7 @@ fn rollback_and_snapshot() {
     c.op = Some(put(0));
     s.apply(&c, true, &mut vec![]).unwrap();
     let captured = s.capture();
-    assert!(Arc::ptr_eq(&captured.events[0].1, &s.events(0)[0]));
-    assert!(Arc::ptr_eq(
-        &captured.floors[0].0,
-        s.buckets.keys().next().unwrap()
-    ));
+    assert!(Arc::ptr_eq(&captured.buckets, &s.buckets));
     let img = captured.image();
     s.restore(Image::decode(img.encode_to_vec().as_slice()).unwrap());
     assert_eq!(s.capture().image(), img)
@@ -1095,11 +1445,12 @@ mod tests {
         assert!(state.capture().image().internal.is_empty());
         let data = state
             .capture()
-            .raft_image(Membership::default())
+            .raft_image(Membership::default(), |_| unreachable!())
+            .unwrap()
             .encode_to_vec();
         let mut restored = Shard::new(2);
         restored.restore(Image::decode(data.as_slice()).unwrap());
-        assert_eq!(restored.intent, cmd.intent);
+        assert_eq!(restored.intent.as_deref(), cmd.intent.as_ref());
         assert!(restored.apply(&cmd, true, &mut vec![]).is_err());
     }
 
@@ -1118,9 +1469,65 @@ mod tests {
     }
 
     #[test]
+    fn eviction_rechecks_versions_and_excludes_leases() {
+        let mut s = Shard::new(2);
+        let key = b"/keyspaces/tidb/1/x";
+        let mut leased = put(b"/keyspaces/tidb/2/y", 1);
+        leased.grants.push(LeaseGrantRequest { id: 1, ttl: 60 });
+        s.apply(&leased, false, &mut vec![]).unwrap();
+        s.apply(&put(key, 0), false, &mut vec![]).unwrap();
+        let mut targets = s.collect_evictable(0, 256, 4 << 20);
+        assert_eq!(targets.len(), 1);
+        let (ks, v, bytes) = targets.pop().unwrap();
+        assert_eq!(&*ks, "1");
+        let stub = ColdStub {
+            object_key: "pack".into(),
+            offset: 0,
+            len: bytes.len() as u32,
+            crc32: crc32fast::hash(&bytes),
+        };
+        s.apply(&put(key, 0), false, &mut vec![]).unwrap();
+        assert_eq!(
+            s.commit_evictions(vec![(ks.clone(), v, stub.clone())], 0),
+            0
+        );
+        let (_, v, bytes) = s.collect_evictable(0, 1, 4096).pop().unwrap();
+        let stub = ColdStub {
+            len: bytes.len() as u32,
+            crc32: crc32fast::hash(&bytes),
+            ..stub
+        };
+        assert_eq!(
+            s.commit_evictions(vec![(ks.clone(), v, stub.clone())], 0),
+            1
+        );
+        assert!(s.buckets["1"].hot().is_empty());
+        assert_eq!(s.buckets["1"].revisions.capacity(), 0);
+        let watch = WatchCreateRequest {
+            key: key.into(),
+            start_revision: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.cold_targets_for_watch(&watch),
+            vec![(ks.clone(), stub.clone())]
+        );
+        assert!(s.install_rehydrated(&ks, &stub, &bytes).unwrap());
+        assert!(!s.install_rehydrated(&ks, &stub, &bytes).unwrap());
+        assert_eq!(s.select(key, &[], s.rev)[0].version, 2);
+        let (tx, mut rx) = Sink::channel();
+        s.watch(watch, tx, true, false);
+        assert!(rx.try_recv().unwrap().response.created);
+        for version in 1..=2 {
+            let replay = rx.try_recv().unwrap();
+            assert_eq!(replay.events[0].kv.as_ref().unwrap().version, version);
+        }
+    }
+
+    #[test]
     fn renewal_extends_deadline_unless_expiring() {
         let mut s = Shard::new(0);
-        s.leases.insert(1, Lease::new(60));
+        Arc::make_mut(&mut s.leases).insert(1, Lease::new(60));
         let l = &s.leases[&1];
         let mut c = Command {
             lookup: Some(LeaseTimeToLiveRequest { id: 1, keys: false }),

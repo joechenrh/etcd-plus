@@ -1,4 +1,4 @@
-use crate::{metrics, pb::*, shard::*, tls::Socket, wal::Wal, Config};
+use crate::{metrics, pb::*, s3::S3Client, shard::*, tls::Socket, wal::Wal, Config};
 use prost::Message as Prost;
 use raft::{
     eraftpb::{
@@ -21,7 +21,7 @@ use tokio::{
     net::TcpListener,
     sync::{
         mpsc::{self, UnboundedReceiver as Rx, UnboundedSender as Tx},
-        oneshot, watch, Semaphore,
+        oneshot, watch, Notify, Semaphore,
     },
     time::{sleep, timeout},
 };
@@ -130,8 +130,15 @@ async fn persist(tx: &Tx<Write>, records: Vec<(u32, Record)>) {
 
 type EncodedSnapshot = (u64, Arc<Vec<u8>>);
 
-fn encode_snapshot(capture: Captured, membership: Membership) -> Vec<u8> {
-    capture.raft_image(membership).encode_to_vec()
+fn encode_snapshot(
+    capture: Captured,
+    membership: Membership,
+    s3: Option<&S3Client>,
+) -> Result<Vec<u8>, Error> {
+    let image = capture.raft_image(membership, |stub| {
+        tokio::runtime::Handle::current().block_on(fetch_bucket(s3.unwrap(), stub))
+    })?;
+    Ok(image.encode_to_vec())
 }
 
 fn snapshot_data(
@@ -139,12 +146,15 @@ fn snapshot_data(
     index: u64,
     state: &RwLock<Shard>,
     membership: &Membership,
-) -> impl FnOnce() -> Arc<Vec<u8>> {
+) -> impl FnOnce(Option<&S3Client>) -> Result<Arc<Vec<u8>>, Error> {
     let data = match cache {
         Some((cached, bytes)) if *cached == index => Ok(bytes.clone()),
         _ => Err((state.read().unwrap().capture(), membership.clone())),
     };
-    move || data.unwrap_or_else(|(capture, members)| Arc::new(encode_snapshot(capture, members)))
+    move |s3| match data {
+        Ok(bytes) => Ok(bytes),
+        Err((capture, members)) => encode_snapshot(capture, members, s3).map(Arc::new),
+    }
 }
 
 fn save_snapshot(
@@ -152,14 +162,23 @@ fn save_snapshot(
     id: u32,
     mut record: Record,
     captured: Option<(Captured, Membership)>,
-) -> oneshot::Receiver<EncodedSnapshot> {
+) -> oneshot::Receiver<Option<EncodedSnapshot>> {
     let dir = e.cfg.dir.join("snap");
     let disk = e.disk.clone();
     let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
+    let s3 = e.cfg.s3.clone();
+    tokio::task::spawn_blocking(move || {
         let snap = record.snap.as_mut().unwrap();
         if let Some((capture, membership)) = captured {
-            snap.data = encode_snapshot(capture, membership)
+            match encode_snapshot(capture, membership, s3.as_ref()) {
+                Ok(data) => snap.data = data,
+                Err((_, err)) => {
+                    metrics::SNAPSHOTS[1].fetch_add(1, Ordering::Relaxed);
+                    eprintln!("snapshot encoding failed: {err}");
+                    let _ = tx.send(None);
+                    return;
+                }
+            }
         }
         let index = snap.get_metadata().index;
         let path = dir.join(format!("{id}.snap"));
@@ -173,7 +192,7 @@ fn save_snapshot(
         metrics::SNAPSHOTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
         result.unwrap();
         let _ = disk.send(Write::Checkpoint(id, record.seq));
-        let _ = tx.send((index, Arc::new(record.snap.unwrap().data)));
+        let _ = tx.send(Some((index, Arc::new(record.snap.unwrap().data))));
     });
     rx
 }
@@ -208,7 +227,7 @@ struct Group {
     pending: HashMap<Vec<u8>, (Instant, Command, Response)>,
     reads: Vec<(u64, Vec<u8>)>,
     ack: HashMap<u64, Instant>,
-    snapshotting: Option<oneshot::Receiver<EncodedSnapshot>>,
+    snapshotting: Option<oneshot::Receiver<Option<EncodedSnapshot>>>,
     cached: Option<EncodedSnapshot>,
     term: u64,
     membership: Membership,
@@ -250,6 +269,7 @@ struct Claim {
     claimed_at: Instant,
 }
 pub struct Engine {
+    rehydrating: Flights,
     pub cfg: Arc<Config>,
     pub states: Vec<Arc<RwLock<Shard>>>,
     workers: Vec<Tx<(usize, Input)>>,
@@ -310,7 +330,181 @@ impl ReconfigIntent {
     }
 }
 
+type Flights = Mutex<HashMap<(usize, Arc<str>), Arc<Notify>>>;
+
+struct Flight<'a> {
+    flights: &'a Flights,
+    key: (usize, Arc<str>),
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .unwrap()
+            .remove(&self.key)
+            .unwrap()
+            .notify_waiters();
+    }
+}
+
+async fn fetch_bucket(s3: &S3Client, stub: &ColdStub) -> Result<Vec<u8>, Error> {
+    let bytes = s3
+        .get_range(&stub.object_key, stub.offset, stub.len as u64)
+        .await
+        .map_err(|e| (14, e.to_string()))?;
+    if crc32fast::hash(&bytes) != stub.crc32 {
+        return Err((15, "cold bucket CRC mismatch".into()));
+    }
+    Ok(bytes)
+}
+
 impl Engine {
+    async fn rehydrate(&self, shard: usize, ks: Arc<str>, stub: ColdStub) -> Result<(), Error> {
+        let key = (shard, ks);
+        let wait = {
+            let mut flights = self.rehydrating.lock().unwrap();
+            if let Some(n) = flights.get(&key) {
+                Some(n.clone().notified_owned())
+            } else {
+                flights.insert(key.clone(), Arc::new(Notify::new()));
+                None
+            }
+        };
+        if let Some(wait) = wait {
+            wait.await;
+            return Ok(());
+        }
+        let flight = Flight {
+            flights: &self.rehydrating,
+            key,
+        };
+        let ks = &flight.key.1;
+        let state = &self.states[shard];
+        // The previous flight may have finished between target discovery and registration.
+        if !state.read().unwrap().is_cold(ks, &stub) {
+            return Ok(());
+        }
+        let bytes = fetch_bucket(self.cfg.s3.as_ref().unwrap(), &stub).await?;
+        let mut state = state.write().unwrap();
+        if state.install_rehydrated(ks, &stub, &bytes)? {
+            metrics::COLD_KEYSPACES.fetch_sub(1, Ordering::Relaxed);
+            metrics::COLD_REHYDRATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    async fn ensure_hot(
+        &self,
+        i: usize,
+        targets: impl Fn(&Shard) -> Vec<(Arc<str>, ColdStub)>,
+    ) -> Result<(), Error> {
+        // Long exports and compactions can outlast the idle timeout. Keep earlier
+        // ranges resident until the last fetch completes.
+        let mut guard = None;
+        loop {
+            let cold = {
+                let state = self.states[i].read().unwrap();
+                let cold = targets(&state);
+                if !cold.is_empty() && guard.is_none() {
+                    guard = Some(state.eviction_guard.clone())
+                }
+                cold
+            };
+            if cold.is_empty() {
+                return Ok(());
+            }
+            for (ks, stub) in cold {
+                self.rehydrate(i, ks, stub).await?
+            }
+        }
+    }
+
+    async fn ensure_hot_for_command(&self, i: usize, c: &Command) -> Result<(), Error> {
+        self.ensure_hot(i, |s| s.cold_targets_for_command(c)).await
+    }
+
+    pub async fn ensure_hot_for_watch(
+        &self,
+        i: usize,
+        w: &WatchCreateRequest,
+    ) -> Result<(), Error> {
+        self.ensure_hot(i, |s| s.cold_targets_for_watch(w)).await
+    }
+
+    async fn hot_read(
+        &self,
+        i: usize,
+        c: &Command,
+    ) -> Result<std::sync::RwLockReadGuard<'_, Shard>, Error> {
+        loop {
+            {
+                let state = self.states[i].read().unwrap();
+                if state.cold_targets_for_command(c).is_empty() {
+                    return Ok(state);
+                }
+            }
+            self.ensure_hot_for_command(i, c).await?;
+        }
+    }
+
+    async fn evict(&self, s3: &S3Client, i: usize, idle_ms: i64, seq: u64) -> io::Result<()> {
+        let targets = self.states[i]
+            .read()
+            .unwrap()
+            .collect_evictable(idle_ms, 256, 4 << 20);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let object_key: Arc<str> =
+            format!("cold/node-{}/shard-{i}/pack-{seq:016}.bin", self.cfg.id).into();
+        let mut pack = vec![];
+        let mut evicted = vec![];
+        for (ks, version, bytes) in targets {
+            let stub = ColdStub {
+                object_key: object_key.clone(),
+                offset: pack.len() as u64,
+                len: bytes.len() as u32,
+                crc32: crc32fast::hash(&bytes),
+            };
+            pack.extend(bytes);
+            evicted.push((ks, version, stub));
+        }
+        s3.put_object(&object_key, &pack).await?;
+        let mut state = self.states[i].write().unwrap();
+        let count = state.commit_evictions(evicted, idle_ms) as u64;
+        metrics::COLD_KEYSPACES.fetch_add(count, Ordering::Relaxed);
+        metrics::COLD_EVICTIONS.fetch_add(count, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn sweep(self: Arc<Self>, s3: S3Client) {
+        while let Err(err) = s3.ensure_bucket().await {
+            eprintln!("cold bucket unavailable: {err}");
+            sleep(Duration::from_secs(5)).await;
+        }
+        let idle = self.cfg.cold_idle_sec;
+        let idle_ms = i64::try_from(idle.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let interval = if idle == 1 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs((idle / 2).clamp(1, 30))
+        };
+        let mut seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        loop {
+            sleep(interval).await;
+            for i in 0..self.states.len() {
+                seq += 1;
+                if let Err(err) = self.evict(&s3, i, idle_ms, seq).await {
+                    eprintln!("cold pack upload failed: {err}")
+                }
+            }
+        }
+    }
+
     fn refresh_peers(self: &Arc<Self>) {
         let memberships = self.memberships.read().unwrap();
         let mut addresses = HashMap::new();
@@ -662,10 +856,11 @@ impl Engine {
             next: AtomicU64::new(now() as u64 * 1000),
             grants: Mutex::default(),
             quotas: Mutex::default(),
+            rehydrating: Mutex::default(),
         });
         // Replay committed configuration changes before accepting MemberList.
         for gs in &mut groups {
-            flush(&e, gs);
+            flush(&e, gs).await;
         }
         (e, groups.into_iter().zip(inputs).collect())
     }
@@ -675,6 +870,9 @@ impl Engine {
         let count = n.min(4.max(std::thread::available_parallelism().unwrap().get() * 2));
         let (e, workers) = Self::recover(cfg, count).await;
         e.refresh_peers();
+        if let Some(s3) = e.cfg.s3.clone().filter(|_| e.cfg.cold_idle_sec > 0) {
+            tokio::spawn(e.clone().sweep(s3));
+        }
         for (gs, input) in workers {
             tokio::spawn(worker(e.clone(), gs, input));
         }
@@ -725,8 +923,9 @@ impl Engine {
     }
 
     async fn call(&self, i: usize, c: Command, forwarded: bool) -> Reply {
+        self.ensure_hot_for_command(i, &c).await?;
         if c.is_read() {
-            let state = self.states[i].read().unwrap();
+            let state = self.hot_read(i, &c).await?;
             if state.has_valid_lease() {
                 return state.read(&c);
             }
@@ -929,7 +1128,7 @@ impl Engine {
             ..Default::default()
         };
         if serializable {
-            return self.states[i].read().unwrap().read(&c);
+            return self.hot_read(i, &c).await?.read(&c);
         }
         for id in leases {
             if self.states[i].read().unwrap().leases.contains_key(&id) {
@@ -1387,7 +1586,7 @@ impl Group {
         let mut revoke = vec![];
         {
             let state = self.state.write().unwrap();
-            for (&id, l) in &state.leases {
+            for (&id, l) in state.leases.iter() {
                 if expired(l) {
                     l.mark_expiring();
                     revoke.push(id);
@@ -1450,8 +1649,11 @@ impl Group {
             let to = m.to;
             let (tx, rx) = oneshot::channel();
             let sender = worker.clone();
+            let s3 = e.cfg.s3.clone();
             tokio::task::spawn_blocking(move || {
-                let bytes = encode();
+                let Ok(bytes) = encode(s3.as_ref()) else {
+                    return;
+                };
                 snap.data = (*bytes).clone();
                 let _ = sender.send((i, Input::Encoded((index, bytes))));
                 m.snapshot = Some(snap);
@@ -1470,7 +1672,7 @@ impl Group {
         }
     }
 
-    fn apply(&mut self, e: &Arc<Engine>, entries: Vec<Entry>) {
+    async fn apply(&mut self, e: &Arc<Engine>, entries: Vec<Entry>) {
         for ent in entries {
             self.applied = ent.index;
             if ent.data.is_empty() {
@@ -1481,7 +1683,32 @@ impl Group {
                 continue;
             }
             let c = Command::decode(ent.data.as_slice()).unwrap();
-            let mut state = self.state.write().unwrap();
+            let mut state = loop {
+                if self
+                    .state
+                    .read()
+                    .unwrap()
+                    .cold_targets_for_command(&c)
+                    .is_empty()
+                {
+                    let state = self.state.write().unwrap();
+                    if state.cold_targets_for_command(&c).is_empty() {
+                        break state;
+                    }
+                }
+                let hot = e.ensure_hot_for_command(self.id as usize, &c);
+                let handle = tokio::runtime::Handle::current();
+                let result =
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                        tokio::task::block_in_place(|| handle.block_on(hot))
+                    } else {
+                        hot.await
+                    };
+                if let Err((_, err)) = result {
+                    eprintln!("retrying committed entry after cold read failed: {err}");
+                    sleep(Duration::from_secs(1)).await;
+                }
+            };
             let mut dispatches = vec![];
             let pending = self.pending.remove(&ent.context);
             let r = state.apply(
@@ -1519,7 +1746,7 @@ impl Group {
     fn checkpoint(&mut self, e: &Engine) {
         if let Some(rx) = &mut self.snapshotting {
             match rx.try_recv() {
-                Ok((index, data)) => {
+                Ok(Some((index, data))) => {
                     self.cached = Some((index, data));
                     self.node.store().wl().compact(index).unwrap();
                     self.last_snap = index;
@@ -1527,6 +1754,10 @@ impl Group {
                 }
                 Err(oneshot::error::TryRecvError::Empty) => return,
                 Err(err) => panic!("snapshot failed: {err}"),
+                Ok(None) => {
+                    self.snapshotting = None;
+                    return;
+                }
             }
         }
         if self.applied >= self.last_snap + 5000 {
@@ -1566,7 +1797,7 @@ impl Group {
         let s = self.node.snap().unwrap();
         if let Some(rx) = &mut self.snapshotting {
             match rx.try_recv() {
-                Ok((index, data)) if index == s.get_metadata().index => {
+                Ok(Some((index, data))) if index == s.get_metadata().index => {
                     self.snapshotting = None;
                     self.install(e, s.clone(), index, data);
                     return true;
@@ -1612,7 +1843,7 @@ impl Group {
         self.node.store().wl().apply_snapshot(s).unwrap();
     }
 
-    fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Option<Record> {
+    async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Option<Record> {
         let number = rd.number();
         let persisted = rd.take_persisted_messages();
         let record = if !rd.entries().is_empty() || rd.hs().is_some() {
@@ -1666,12 +1897,12 @@ impl Group {
                 entries.append(&mut committed);
             }
         }
-        self.apply(e, committed);
-        self.finish_apply(e);
+        self.apply(e, committed).await;
+        self.finish_apply(e).await;
         record
     }
 
-    fn persisted(&mut self, e: &Arc<Engine>, number: u64) {
+    async fn persisted(&mut self, e: &Arc<Engine>, number: u64) {
         while self.persisting.front().is_some_and(|p| p.number <= number) {
             let p = self.persisting.pop_front().unwrap();
             self.transmit(e, p.messages);
@@ -1680,13 +1911,13 @@ impl Group {
         if let Some((_, entries)) = self.deferred.take_if(|(n, _)| *n <= number) {
             // Raft has already restored the configuration of a pending snapshot.
             if self.node.snap().is_none() {
-                self.apply(e, entries);
+                self.apply(e, entries).await;
             }
         }
-        self.finish_apply(e);
+        self.finish_apply(e).await;
     }
 
-    fn finish_apply(&mut self, e: &Engine) {
+    async fn finish_apply(&mut self, e: &Engine) {
         let log = &self.node.raft.raft_log;
         if self.applied > log.applied && self.applied <= log.persisted {
             self.node.advance_apply_to(self.applied);
@@ -1697,14 +1928,18 @@ impl Group {
                 continue;
             }
             if let Some((_, c, tx)) = self.pending.remove(&key) {
-                let _ = tx.send(self.state.read().unwrap().read(&c));
+                let result = e
+                    .hot_read(self.id as usize, &c)
+                    .await
+                    .and_then(|s| s.read(&c));
+                let _ = tx.send(result);
             }
         }
         self.publish(e);
     }
 }
 
-fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
+async fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
     let mut records = vec![];
     let mut ready = vec![];
     for g in groups.iter_mut() {
@@ -1714,7 +1949,7 @@ fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
             }
             let rd = g.node.ready();
             let number = rd.number();
-            if let Some(record) = g.advance(e, rd) {
+            if let Some(record) = g.advance(e, rd).await {
                 records.push((g.id, record));
                 ready.push((g.id as usize, number));
             }
@@ -1760,7 +1995,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             let slot = i / e.workers.len();
             let g = &mut groups[slot];
             match msg {
-                Input::Persisted(number) => g.persisted(&e, number),
+                Input::Persisted(number) => g.persisted(&e, number).await,
                 Input::Encoded(data) => {
                     if data.0 == g.applied {
                         g.cached = Some(data)
@@ -1796,9 +2031,13 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 }
             });
         }
-        flush(&e, &mut groups);
+        flush(&e, &mut groups).await;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/s3.rs"]
+mod mock_s3;
 
 #[cfg(test)]
 mod tests {
@@ -1879,7 +2118,7 @@ mod tests {
             else {
                 panic!("expected WAL completion")
             };
-            g.persisted(e, number);
+            g.persisted(e, number).await;
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1908,7 +2147,7 @@ mod tests {
         };
         append.set_msg_type(MessageType::MsgAppend);
         groups[0].step(&e, append);
-        flush(&e, &mut groups);
+        flush(&e, &mut groups).await;
         acknowledge(&e, &mut groups[0], &mut rx).await;
 
         let mut heartbeat = Message {
@@ -1920,7 +2159,7 @@ mod tests {
         };
         heartbeat.set_msg_type(MessageType::MsgHeartbeat);
         groups[0].step(&e, heartbeat);
-        flush(&e, &mut groups);
+        flush(&e, &mut groups).await;
         assert!(groups[0].membership.contains(2));
         assert_eq!(groups[0].applied, 0);
         acknowledge(&e, &mut groups[0], &mut rx).await;
@@ -2056,13 +2295,13 @@ mod tests {
     fn snapshot_cache_matches_applied_index() {
         let state = RwLock::new(Shard::new(2));
         let members = Membership::default();
-        let bytes = snapshot_data(&None, 4, &state, &members)();
+        let bytes = snapshot_data(&None, 4, &state, &members)(None).unwrap();
         let cache = Some((4, bytes.clone()));
         assert!(Arc::ptr_eq(
             &bytes,
-            &snapshot_data(&cache, 4, &state, &members)()
+            &snapshot_data(&cache, 4, &state, &members)(None).unwrap()
         ));
-        let fresh = snapshot_data(&cache, 5, &state, &members)();
+        let fresh = snapshot_data(&cache, 5, &state, &members)(None).unwrap();
         assert!(!Arc::ptr_eq(&bytes, &fresh));
         assert_eq!(
             Image::decode(fresh.as_slice()).unwrap().membership,
@@ -2096,13 +2335,136 @@ mod tests {
             client_tls: Default::default(),
             peer_tls: Default::default(),
             s3: None,
+            cold_idle_sec: 0,
         }
     }
 
-    async fn single_node(dir: &std::path::Path) -> Arc<Engine> {
+    #[tokio::test]
+    async fn cold_mvcc_and_snapshot() {
+        let (endpoint, store) = mock_s3::start().await;
+        let s3 = S3Client::new(crate::s3::S3Config {
+            endpoint,
+            bucket: "bucket".into(),
+            prefix: String::new(),
+            region: "us-east-1".into(),
+            access_key: "test".into(),
+            secret_key: "test".into(),
+            session_token: None,
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let e = single_node(dir.path(), Some(s3.clone())).await;
+        let key = b"/keyspaces/tidb/1/x";
+        let put = |value| RequestOp {
+            request_put: Some(PutRequest {
+                key: key.into(),
+                value: vec![value],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let range = |revision| RequestOp {
+            request_range: Some(RangeRequest {
+                key: key.into(),
+                revision,
+                serializable: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        e.execute(put(1)).await.unwrap();
+        let first = e.execute(range(0)).await.unwrap();
+        let original = RangeResponse::decode(first.as_slice())
+            .unwrap()
+            .kvs
+            .remove(0);
+        e.evict(&s3, 0, 0, 1).await.unwrap();
+        store.corrupt.store(true, Ordering::SeqCst);
+        assert_eq!(e.execute(range(0)).await.unwrap_err().0, 15);
+        assert!(e.rehydrating.lock().unwrap().is_empty());
+        let (a, b) = tokio::join!(e.execute(range(0)), e.execute(range(0)));
+        assert_eq!(a.unwrap(), first);
+        assert_eq!(b.unwrap(), first);
+        assert_eq!(store.gets.load(Ordering::SeqCst), 2);
+        e.evict(&s3, 0, 0, 2).await.unwrap();
+        // Replicated entries can reach apply without passing through the local call path.
+        let (tx, rx) = oneshot::channel();
+        e.send(
+            0,
+            Input::Call(
+                Box::new(Command {
+                    op: Some(put(2)),
+                    ..Default::default()
+                }),
+                tx,
+            ),
+        );
+        timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        e.evict(&s3, 0, 0, 3).await.unwrap();
+        let history = e.execute(range(original.mod_revision)).await.unwrap();
+        assert_eq!(
+            RangeResponse::decode(history.as_slice()).unwrap().kvs,
+            [original]
+        );
+        e.evict(&s3, 0, 0, 4).await.unwrap();
+        let cas = RequestOp {
+            request_txn: Some(TxnRequest {
+                compare: vec![Compare {
+                    key: key.into(),
+                    version: 2,
+                    ..Default::default()
+                }],
+                success: vec![put(3)],
+                failure: vec![],
+            }),
+            ..Default::default()
+        };
+        let result = e.execute(cas).await.unwrap();
+        assert!(TxnResponse::decode(result.as_slice()).unwrap().succeeded);
+        e.evict(&s3, 0, 0, 5).await.unwrap();
+        let delete = RequestOp {
+            request_delete_range: Some(DeleteRangeRequest {
+                key: key.into(),
+                prev_kv: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = e.execute(delete).await.unwrap();
+        let deleted = DeleteRangeResponse::decode(result.as_slice()).unwrap();
+        assert_eq!(deleted.prev_kvs[0].value, [3]);
+        assert_eq!(deleted.prev_kvs[0].version, 3);
+        let expected = e.export(0).await.unwrap();
+        e.evict(&s3, 0, 0, 6).await.unwrap();
+        let capture = e.states[0].read().unwrap().capture();
+        let data = tokio::task::spawn_blocking(move || {
+            encode_snapshot(capture, Membership::default(), Some(&s3))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(metrics::COLD_KEYSPACES.load(Ordering::Relaxed), 1);
+        e.states[0]
+            .write()
+            .unwrap()
+            .restore(Image::decode(data.as_slice()).unwrap());
+        assert_eq!(metrics::COLD_KEYSPACES.load(Ordering::Relaxed), 0);
+        let restored = e.export(0).await.unwrap();
+        assert_eq!(
+            Image::decode(expected.1).unwrap(),
+            Image::decode(restored.1).unwrap()
+        );
+    }
+
+    async fn single_node(dir: &std::path::Path, s3: Option<S3Client>) -> Arc<Engine> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let cfg = node_config(dir, addr);
+        let mut cfg = node_config(dir, addr);
+        cfg.s3 = s3;
         let e = Engine::start(Arc::new(cfg), listener).await;
         timeout(Duration::from_secs(10), async {
             while !e.states[0].read().unwrap().has_valid_lease() {
@@ -2125,7 +2487,7 @@ mod tests {
     #[tokio::test]
     async fn tick_fences_expiration_until_step_down() {
         let dir = std::env::temp_dir().join(format!("expire-{}", std::process::id()));
-        let e = single_node(&dir).await;
+        let e = single_node(&dir, None).await;
         let mut g = Group {
             persisting: VecDeque::new(),
             deferred: None,
@@ -2153,7 +2515,7 @@ mod tests {
             membership: e.memberships.read().unwrap()[0].clone(),
         };
         for id in [1, 2] {
-            g.state.write().unwrap().leases.insert(id, Lease::new(1));
+            Arc::make_mut(&mut g.state.write().unwrap().leases).insert(id, Lease::new(1));
         }
         let state = g.state.clone();
         let wait_for_expiry = async || {
@@ -2189,7 +2551,7 @@ mod tests {
     #[tokio::test]
     async fn bound_renewals_do_not_advance_raft() {
         let dir = std::env::temp_dir().join(format!("renew-{}", std::process::id()));
-        let e = single_node(&dir).await;
+        let e = single_node(&dir, None).await;
         for id in [7, 8] {
             e.grant(LeaseGrantRequest { id, ttl: 60 }).unwrap();
             e.execute(RequestOp {
@@ -2233,7 +2595,7 @@ mod tests {
 
     async fn snapshot_round(dir: &std::path::Path, restart: bool) {
         let start = Instant::now();
-        let e = single_node(dir).await;
+        let e = single_node(dir, None).await;
         if restart {
             assert!(start.elapsed() >= TICK * ELECTION_TICKS as u32);
         }
@@ -2365,6 +2727,7 @@ mod tests {
                         client_tls: Default::default(),
                         peer_tls: Default::default(),
                         s3: None,
+                        cold_idle_sec: 0,
                     }),
                     l,
                 )

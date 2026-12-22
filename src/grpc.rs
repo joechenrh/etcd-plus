@@ -188,7 +188,7 @@ impl Drop for Watches<'_> {
 }
 
 impl Watches<'_> {
-    fn handle(&mut self, q: WatchRequest) {
+    async fn handle(&mut self, q: WatchRequest) -> Result<(), Error> {
         if let Some(mut w) = q.create_request {
             if w.watch_id == 0 {
                 self.id += 1;
@@ -204,10 +204,16 @@ impl Watches<'_> {
                 }
             } else {
                 let i = shard_for_key(&w.key, self.e.states.len());
-                self.e.states[i]
-                    .write()
-                    .unwrap()
-                    .watch(w, self.tx.clone(), true, cross)
+                loop {
+                    if w.start_revision > 0 {
+                        self.e.ensure_hot_for_watch(i, &w).await?;
+                    }
+                    let mut state = self.e.states[i].write().unwrap();
+                    if state.cold_targets_for_watch(&w).is_empty() {
+                        state.watch(w, self.tx.clone(), true, cross);
+                        break;
+                    }
+                }
             }
         } else {
             let mut r = WatchResponse {
@@ -224,6 +230,7 @@ impl Watches<'_> {
             }
             self.tx.send(r);
         }
+        Ok(())
     }
 }
 
@@ -244,7 +251,7 @@ async fn run(
                 tokio::select! {
                     msg = next(&mut input, &mut buf) => {
                         let Some(b) = msg? else { return Ok(()) };
-                        watches.handle(decode(b)?)
+                        watches.handle(decode(b)?).await?
                     },
                     Some(r) = rx.recv() => write(out, &r.encode()).await?
                 }

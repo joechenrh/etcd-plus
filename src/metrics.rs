@@ -114,6 +114,10 @@ pub static CHANGES: AtomicU64 = AtomicU64::new(0);
 pub static WATCHES: AtomicU64 = AtomicU64::new(0);
 pub static REJECTIONS: AtomicU64 = AtomicU64::new(0);
 
+pub static COLD_KEYSPACES: AtomicU64 = AtomicU64::new(0);
+pub static COLD_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub static COLD_REHYDRATIONS: AtomicU64 = AtomicU64::new(0);
+
 pub fn render(leaders: usize) -> String {
     let mut out = String::from("# TYPE etcd_plus_rpc_duration_seconds histogram\n");
     for (method, rpc) in METHODS.iter().zip(RPC.iter()) {
@@ -145,6 +149,17 @@ pub fn render(leaders: usize) -> String {
         .unwrap();
     }
     for (name, kind, value) in [
+        ("cold_keyspaces", "gauge", COLD_KEYSPACES.load(Relaxed)),
+        (
+            "cold_evictions_total",
+            "counter",
+            COLD_EVICTIONS.load(Relaxed),
+        ),
+        (
+            "cold_rehydrations_total",
+            "counter",
+            COLD_REHYDRATIONS.load(Relaxed),
+        ),
         ("wal_segments", "gauge", SEGMENTS.load(Relaxed)),
         (
             "wal_reclaimed_segments_total",

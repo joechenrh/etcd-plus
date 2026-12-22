@@ -201,7 +201,6 @@ impl S3Client {
         )
     }
 
-    #[allow(dead_code)]
     pub async fn ensure_bucket(&self) -> io::Result<()> {
         let response = self.request("PUT", None, &[], None).await?;
         match response.status {
@@ -217,7 +216,6 @@ impl S3Client {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn put_object(&self, key: &str, body: &[u8]) -> io::Result<()> {
         let response = self.request("PUT", Some(key), body, None).await?;
         match response.status {
@@ -236,7 +234,6 @@ impl S3Client {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn get_range(&self, key: &str, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
