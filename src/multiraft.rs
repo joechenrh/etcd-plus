@@ -319,6 +319,7 @@ struct Claim {
 pub struct Engine {
     uploads: Vec<Arc<Upload>>,
     rehydrating: Flights,
+    rehydrate_limit: Arc<Semaphore>,
     pub cfg: Arc<Config>,
     pub states: Vec<Arc<RwLock<Shard>>>,
     local: Vec<AtomicBool>,
@@ -389,6 +390,21 @@ impl ReconfigIntent {
 
 type Flights = Mutex<HashMap<(usize, Arc<str>), Arc<Notify>>>;
 
+struct RehydrateInflight;
+
+impl RehydrateInflight {
+    fn start() -> Self {
+        metrics::COLD_REHYDRATE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for RehydrateInflight {
+    fn drop(&mut self) {
+        metrics::COLD_REHYDRATE_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Flight<'a> {
     flights: &'a Flights,
     key: (usize, Arc<str>),
@@ -442,7 +458,11 @@ impl Engine {
         if !state.read().unwrap().is_cold(ks, &stub) {
             return Ok(());
         }
-        let bytes = fetch_bucket(self.cfg.s3.as_ref().unwrap(), &stub).await?;
+        let bytes = {
+            let _permit = self.rehydrate_limit.acquire().await.unwrap();
+            let _inflight = RehydrateInflight::start();
+            fetch_bucket(self.cfg.s3.as_ref().unwrap(), &stub).await?
+        };
         let mut state = state.write().unwrap();
         if state.install_rehydrated(ks, &stub, &bytes)? {
             metrics::COLD_KEYSPACES.fetch_sub(1, Ordering::Relaxed);
@@ -1071,6 +1091,7 @@ impl Engine {
             local,
             memberships: RwLock::new(memberships),
             changes: Default::default(),
+            rehydrate_limit: Arc::new(Semaphore::new(cfg.cold_max_rehydrate)),
             cfg,
             leaders: (0..n).map(|_| AtomicU64::new(0)).collect(),
             bound: RwLock::new(bound),
@@ -2932,6 +2953,7 @@ mod tests {
             peer_tls: Default::default(),
             s3: None,
             cold_idle_sec: 0,
+            cold_max_rehydrate: 2,
             checkpoint_interval: 5000,
             s3_restore: false,
         }
@@ -3013,8 +3035,97 @@ mod tests {
         assert!(shared.bootstrap.is_none());
     }
 
+    // Both tests assert process-wide cold gauges.
+    static COLD_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn assert_inflight(count: usize) {
+        assert!(metrics::render(0).contains(&format!(
+            "# TYPE etcd_plus_cold_rehydrate_inflight gauge\netcd_plus_cold_rehydrate_inflight {count}\n"
+        )));
+    }
+
+    #[tokio::test]
+    async fn bounded_cold_rehydration() {
+        let _lock = COLD_TEST.lock().await;
+        let (endpoint, store) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let e = single_node(dir.path(), Some(s3.clone())).await;
+        let gate = Arc::new(Semaphore::new(0));
+        *store.range_gate.lock().unwrap() = Some(gate.clone());
+        let key = |i| format!("/keyspaces/tidb/{i}/x").into_bytes();
+        for i in 1..=6 {
+            e.execute(RequestOp {
+                request_put: Some(PutRequest {
+                    key: key(i),
+                    value: vec![i],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        e.evict(&s3, 0, 0, 1).await.unwrap();
+        let read = |i| {
+            let e = e.clone();
+            tokio::spawn(async move {
+                let bytes = e
+                    .execute(RequestOp {
+                        request_range: Some(RangeRequest {
+                            key: key(i),
+                            serializable: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let response = RangeResponse::decode(bytes.as_slice()).unwrap();
+                assert_eq!(response.kvs.len(), 1);
+                assert_eq!(response.kvs[0].value, vec![i]);
+            })
+        };
+        let stats = &store;
+        let wait_for_ranges = |n| async move {
+            timeout(Duration::from_secs(5), async {
+                while stats.active_ranges.load(Ordering::SeqCst) != n {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_inflight(n);
+        };
+        let reads: Vec<_> = (1..=6).map(read).collect();
+        wait_for_ranges(2).await;
+        gate.add_permits(6);
+        for task in reads {
+            task.await.unwrap();
+        }
+        assert_eq!(store.gets.load(Ordering::SeqCst), 6);
+        assert_eq!(store.peak_ranges.load(Ordering::SeqCst), 2);
+        assert_inflight(0);
+
+        e.evict(&s3, 0, 0, 2).await.unwrap();
+        let task = read(1);
+        wait_for_ranges(1).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_inflight(0);
+        assert_eq!(e.rehydrate_limit.available_permits(), 2);
+
+        // Retry the cancelled read and leave the global cold-keyspace gauge clean.
+        *store.range_gate.lock().unwrap() = None;
+        for i in 1..=6 {
+            read(i).await.unwrap();
+        }
+        assert_inflight(0);
+    }
+
     #[tokio::test]
     async fn cold_mvcc_and_snapshot() {
+        let _lock = COLD_TEST.lock().await;
         let (endpoint, store) = mock_s3::start().await;
         let s3 = test_s3(endpoint);
         let dir = tempfile::tempdir().unwrap();
@@ -3046,6 +3157,7 @@ mod tests {
         e.evict(&s3, 0, 0, 1).await.unwrap();
         store.corrupt.store(true, Ordering::SeqCst);
         assert_eq!(e.execute(range(0)).await.unwrap_err().0, 15);
+        assert_inflight(0);
         assert!(e.rehydrating.lock().unwrap().is_empty());
         let (a, b) = tokio::join!(e.execute(range(0)), e.execute(range(0)));
         assert_eq!(a.unwrap(), first);
@@ -3396,6 +3508,7 @@ mod tests {
                         peer_tls: Default::default(),
                         s3: None,
                         cold_idle_sec: 0,
+                        cold_max_rehydrate: 16,
                         checkpoint_interval: 5000,
                         s3_restore: false,
                     }),

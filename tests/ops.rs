@@ -533,12 +533,13 @@ async fn mtls_rotation_and_metrics() {
     .await
     .is_err());
     let metrics = get(connect(&c.addrs[8], &client).await.unwrap(), "/metrics").await;
-    assert_eq!(metrics.matches("# TYPE ").count(), 14);
+    assert_eq!(metrics.matches("# TYPE ").count(), 15);
     for family in [
         "s3_checkpoints_total",
         "cold_keyspaces",
         "cold_evictions_total",
         "cold_rehydrations_total",
+        "cold_rehydrate_inflight",
         "rpc_duration_seconds",
         "rpc_errors_total",
         "wal_sync_duration_seconds",

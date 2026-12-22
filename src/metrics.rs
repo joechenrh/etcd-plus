@@ -117,6 +117,7 @@ pub static REJECTIONS: AtomicU64 = AtomicU64::new(0);
 
 pub static COLD_KEYSPACES: AtomicU64 = AtomicU64::new(0);
 pub static COLD_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub static COLD_REHYDRATE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 pub static COLD_REHYDRATIONS: AtomicU64 = AtomicU64::new(0);
 
 pub fn render(leaders: usize) -> String {
@@ -165,6 +166,11 @@ pub fn render(leaders: usize) -> String {
             "cold_rehydrations_total",
             "counter",
             COLD_REHYDRATIONS.load(Relaxed),
+        ),
+        (
+            "cold_rehydrate_inflight",
+            "gauge",
+            COLD_REHYDRATE_INFLIGHT.load(Relaxed),
         ),
         ("wal_segments", "gauge", SEGMENTS.load(Relaxed)),
         (

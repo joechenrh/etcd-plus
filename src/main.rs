@@ -16,6 +16,7 @@ struct Config {
     checkpoint_interval: usize,
     s3_restore: bool,
     cold_idle_sec: u64,
+    cold_max_rehydrate: usize,
     s3: Option<s3::S3Client>,
     join: bool,
     client_tls: tls::Tls,
@@ -108,6 +109,7 @@ fn main() {
         checkpoint_interval: flag("checkpoint-interval", "5000").parse().unwrap(),
         s3_restore: flag("s3-restore", "false").parse().unwrap(),
         cold_idle_sec: flag("cold-idle-sec", "0").parse().unwrap(),
+        cold_max_rehydrate: flag("cold-max-rehydrate", "16").parse().unwrap(),
         join: flag("join", "false").parse().unwrap(),
         id,
         dir: flag("data-dir", "data").into(),
@@ -121,6 +123,10 @@ fn main() {
     assert!(
         cfg.cold_idle_sec == 0 || cfg.s3.is_some(),
         "--cold-idle-sec requires S3"
+    );
+    assert!(
+        cfg.cold_max_rehydrate > 0,
+        "--cold-max-rehydrate must be positive"
     );
     assert!(
         cfg.checkpoint_interval > 0,

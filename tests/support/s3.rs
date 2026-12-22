@@ -12,6 +12,9 @@ use tokio::{
 
 #[derive(Default)]
 pub struct Store {
+    pub range_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub active_ranges: AtomicUsize,
+    pub peak_ranges: AtomicUsize,
     pub gets: AtomicUsize,
     pub puts: AtomicUsize,
     pub corrupt: AtomicBool,
@@ -80,6 +83,7 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
         let mut body = vec![0; len];
         stream.read_exact(&mut body).await.unwrap();
         let mut headers = String::new();
+        let range_get = method == "GET" && range.is_some();
         let (status, data) = match (method, query) {
             ("PUT", "") if path == "/bucket" => match *stats.bucket_conflict.lock().unwrap() {
                 Some(code) => (
@@ -137,6 +141,14 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
             }
             ("GET", "") => {
                 stats.gets.fetch_add(1, SeqCst);
+                if range_get {
+                    let active = stats.active_ranges.fetch_add(1, SeqCst) + 1;
+                    stats.peak_ranges.fetch_max(active, SeqCst);
+                    let gate = stats.range_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.acquire().await.unwrap().forget();
+                    }
+                }
                 let objects = stats.objects.lock().unwrap();
                 let (status, mut data) = match (objects.get(path), range) {
                     (Some(data), Some(range)) => {
@@ -162,5 +174,8 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
             "HTTP/1.1 {status} OK\r\n{headers}ETag: \"test\"\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: {}\r\n\r\n",data.len()
         ).as_bytes()).await.unwrap();
         stream.write_all(&data).await.unwrap();
+        if range_get {
+            stats.active_ranges.fetch_sub(1, SeqCst);
+        }
     }
 }
