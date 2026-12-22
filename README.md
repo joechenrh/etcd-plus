@@ -125,6 +125,25 @@ bin/metabackup restore -local-dir "$dir/backup" -voters 1,2,3 \
   -data-dirs "$dir/restored1,$dir/restored2,$dir/restored3"
 ```
 
+### Enable S3 Cold Tiering & Async Checkpoints
+Pass S3/MinIO flags alongside `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`) to offload idle keyspaces to packed S3 objects and asynchronously upload shard checkpoints:
+```bash
+--s3-endpoint http://127.0.0.1:29000 --s3-bucket etcd-plus --s3-prefix prod \
+--cold-idle-sec 300 --checkpoint-interval 5000
+```
+To bootstrap a replacement or clean-disk node directly from its S3 shard checkpoints, add `--s3-restore`.
+
+### Scale Beyond 3 Nodes & Rebalance Shards Online
+Set `--replication-factor` (e.g. `3` on a 6-node cluster) so each node hosts Shard 0 plus only its assigned data shards while transparently forwarding non-local shard requests:
+```bash
+--shards 32 --replication-factor 3
+```
+Inspect shard placement and migrate a shard replica online (`AddVoter -> catch-up -> RemoveVoter`):
+```bash
+curl -fsS http://127.0.0.1:23901/admin/topology
+curl -fsS -X POST "http://127.0.0.1:23901/admin/rebalance?shard=1&from=1&to=4"
+```
+
 ### Enable Client TLS & Peer mTLS
 Add the following flags on every member (certificate/key files hot-reload automatically on mtime change; keep `--stats-addr` on a private network):
 ```bash
@@ -140,11 +159,11 @@ See `cargo test --test ops mtls_rotation_and_metrics` for an end-to-end certific
 
 | Path | Description |
 |---|---|
-| `src/` | Rust `etcd-plus` server (`multiraft.rs`, `shard.rs`, `wal.rs`, `grpc.rs`, `pb.rs`, `tls.rs`, `metrics.rs`, `main.rs`) |
-| `tests/ops.rs` | Integration tests (mTLS + cert rotation, Prometheus metrics, dynamic member replacement under load) |
+| `src/` | Rust `etcd-plus` server (`multiraft.rs`, `shard.rs`, `wal.rs`, `s3.rs`, `grpc.rs`, `pb.rs`, `tls.rs`, `metrics.rs`, `main.rs`) |
+| `tests/` | Integration tests (`ops.rs` + `support/s3.rs`: mTLS rotation, Prometheus metrics, S3 cold tiering & checkpoint restore, dynamic membership, 6-node online shard rebalance) |
 | `cmd/metabackup/` | Consistent multi-shard backup & clean-cluster restore CLI (Local / S3 / MinIO SigV4) |
 | `cmd/{diffprobe,densityprobe,faultprobe,etcdnode}/` | Differential compatibility, density benchmark, fault-injection, and embedded etcd v3.5.10 baseline tools |
-| `scripts/` | Reproducible benchmark, soak, fault-injection, and MinIO backup verification scripts |
+| `scripts/` | Reproducible benchmark, soak, fault-injection, S3 tiering, and MinIO backup verification scripts |
 | `docs/` | [PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) and raw JSON evaluation artifacts |
 
 ### Common Commands
@@ -155,10 +174,11 @@ make clean                 # Remove build outputs in bin/
 
 # Reproducible evaluation suite (stop any running cluster first)
 export ETCD_PLUS_BIN="$PWD/bin/etcd-plus"
-scripts/eval_rust.sh       # 5-workload etcd vs etcd-plus benchmark
-scripts/eval_soak.sh       # 60s sustained load & WAL reclamation
-scripts/eval_faults.sh     # Rolling SIGKILL, full crash, tenant isolation, lease expiry storm
-scripts/eval_backup_s3.sh  # S3/MinIO backup & clean-cluster restore (set MINIO_BIN if not on PATH)
+scripts/eval_rust.sh        # 5-workload etcd vs etcd-plus benchmark
+scripts/eval_soak.sh        # 60s sustained load & WAL reclamation
+scripts/eval_faults.sh      # Rolling SIGKILL, full crash, tenant isolation, lease expiry storm
+scripts/eval_s3_tiering.sh  # MinIO cold keyspace pack eviction, Range GET rehydration, S3 checkpoint restore
+scripts/eval_backup_s3.sh   # S3/MinIO backup & clean-cluster restore (set MINIO_BIN if not on PATH)
 ```
 
 ## License
