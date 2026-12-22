@@ -5,7 +5,8 @@
 [etcd-plus](https://github.com/joechenrh/etcd-plus) replaces a single-Raft-group etcd cluster for multi-tenant metadata workloads where thousands of independent keyspaces share the same cluster hardware. By sharding keyspaces across independent `raft-rs` groups, sharing a preallocated `fdatasync` WAL, and terminating gRPC on an event-driven `tokio + h2` runtime, `etcd-plus` fits far more connections and keyspaces onto the same 3-node footprint.
 
 - **High connection & tenant density:** At 12,000 TCP connections (4,000 dedicated clients), `etcd-plus` uses **83% less peak RSS** (405 MiB vs 2,441 MiB, **6.0× density**) and **54% less server CPU** than etcd v3.5.10.
-- **Multi-keyspace isolation:** Hosts 10,000+ concurrent keyspaces on 16 independent Raft shards (leaders balanced across all nodes) with per-keyspace in-flight write quotas.
+- **Multi-keyspace isolation & horizontal scale:** Hosts 10,000+ concurrent keyspaces across independent Raft shards with per-keyspace in-flight write quotas; scales beyond 3 nodes via `--replication-factor`, Shard 0 topology routing, and online replica migration (`/admin/rebalance`).
+- **S3-backed cold tiering & checkpoints:** Optionally packs idle keyspaces to S3/MinIO (`--cold-idle-sec`) leaving ~48-byte memory stubs with single-flight `Range GET` rehydration, plus async S3 shard checkpoints and clean-node `--s3-restore`.
 - **etcd v3 compatibility:** Passes **113/113 differential checks** against embedded etcd v3.5.10 through both leader and follower endpoints (transparent forwarding).
 - **Production ops built in:** Client TLS & peer mTLS with certificate hot-reload, Prometheus `/metrics`, dynamic `MemberAdd`/`MemberRemove`/`--join` with shard-0 auto-reconciliation, and S3/MinIO backup & clean-cluster restore (`metabackup`).
 
@@ -57,6 +58,8 @@ Every node runs the same single-process Rust binary (`etcd-plus`). Clients can c
 3. **0-RTT leader lease reads & serializable follower reads:** Leaders with fresh quorum confirmation serve linearizable reads directly from `RwLock`-guarded two-level keyspace MVCC buckets without a network `ReadIndex`; `RangeRequest.serializable` reads execute locally on followers.
 4. **Lazy lease binding & zero-WAL leader renewals:** Unattached leases live in memory with zero WAL writes; the first attaching `Put`/`Txn` binds the lease to its keyspace shard. Bound `LeaseKeepAlive` renewals run on the shard leader with zero Raft/WAL writes, serialized against leader-driven expiration via an atomic `expiring` fence.
 5. **Bounded zero-clone watch fan-out:** Committed events are shared via `Arc<Event>` and dispatched after releasing the shard write lock into bounded per-stream queues (`1,024` responses; slow consumers are closed with `ResourceExhausted`).
+6. **S3 cold tiering & async checkpoints:** Idle keyspaces without active leases are packed into immutable S3 objects and replaced by ~48-byte `ColdStub`s, rehydrated on demand via single-flight `Range GET` with CRC32 checks. Local shard snapshots asynchronously upload S3 checkpoints for clean-node `--s3-restore`.
+7. **Horizontal scaling & online shard rebalance:** Setting `--replication-factor` (e.g. `3` on a 6-node cluster) hosts only assigned data shards per node, persists the placement table on Shard 0 (`/admin/topology`), transparently forwards non-local shard requests across nodes, and supports online replica migration (`POST /admin/rebalance`) via `AddVoter -> catch-up -> RemoveVoter`.
 
 ---
 
