@@ -305,6 +305,7 @@ pub struct Engine {
     rehydrating: Flights,
     pub cfg: Arc<Config>,
     pub states: Vec<Arc<RwLock<Shard>>>,
+    slots: Vec<Option<usize>>,
     workers: Vec<Tx<(usize, Input)>>,
     disk: Tx<Write>,
     leaders: Vec<AtomicU64>,
@@ -333,6 +334,13 @@ fn packet(id: u64, kind: u8, shard: usize, data: &[u8]) -> Packet {
 }
 
 impl Membership {
+    fn placement(&self, i: usize) -> ShardPlacement {
+        ShardPlacement {
+            shard: i as u32,
+            voters: self.members.iter().map(|p| p.id).collect(),
+        }
+    }
+
     fn validate(&self, snap: &Snapshot) {
         let voters = &snap.get_metadata().get_conf_state().voters;
         assert_eq!(self.members.len(), voters.len());
@@ -538,7 +546,7 @@ impl Engine {
         let memberships = self.memberships.read().unwrap();
         let mut addresses = HashMap::new();
         // A removed peer may still be needed by a shard later in the change.
-        for m in memberships.iter() {
+        for m in &memberships[..self.managed_shards()] {
             if m.members.is_empty() {
                 addresses.extend(self.cfg.peers.iter().map(|(&id, a)| (id, a)));
             } else if m.contains(self.cfg.id) {
@@ -595,6 +603,14 @@ impl Engine {
             .collect()
     }
 
+    fn managed_shards(&self) -> usize {
+        if self.cfg.replication_factor == 0 {
+            self.cfg.shards
+        } else {
+            1
+        }
+    }
+
     pub async fn change_member(&self, change: MemberChange) -> Result<u64, Error> {
         let guard = self.changes.lock().await;
         let (id, intent) = {
@@ -605,7 +621,10 @@ impl Engine {
                 return Err(unavailable());
             }
             if let Some(old) = &state.intent {
-                if memberships.iter().any(|m| old.pending_change(m).is_some()) {
+                if memberships[..self.managed_shards()]
+                    .iter()
+                    .any(|m| old.pending_change(m).is_some())
+                {
                     return Err(unavailable());
                 }
             }
@@ -653,10 +672,7 @@ impl Engine {
         .await?;
         drop(guard);
         timeout(Duration::from_secs(30), async {
-            while self
-                .memberships
-                .read()
-                .unwrap()
+            while self.memberships.read().unwrap()[..self.managed_shards()]
                 .iter()
                 .any(|m| intent.pending_change(m).is_some())
             {
@@ -670,7 +686,42 @@ impl Engine {
 
     async fn reconcile(&self) {
         let _guard = self.changes.lock().await;
-        for i in 0..self.states.len() {
+        let topology = {
+            let state = self.states[0].read().unwrap();
+            if !state.has_valid_lease() {
+                return;
+            }
+            let old = state.topology.as_ref();
+            let memberships = self.memberships.read().unwrap();
+            let managed = self.managed_shards();
+            let changed = old.is_none_or(|t| {
+                memberships[..managed]
+                    .iter()
+                    .zip(&t.shards)
+                    .any(|(m, p)| m.members.iter().map(|p| p.id).ne(p.voters.iter().copied()))
+            });
+            changed.then(|| Topology {
+                version: old.map_or(1, |t| t.version + 1),
+                shards: memberships
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| match old {
+                        Some(t) if i >= managed => t.shards[i].clone(),
+                        _ => m.placement(i),
+                    })
+                    .collect(),
+            })
+        };
+        if let Some(topology) = topology {
+            let cmd = Command {
+                topology: Some(topology),
+                ..Default::default()
+            };
+            if self.call(0, cmd, false).await.is_err() {
+                return;
+            }
+        }
+        for i in 0..self.managed_shards() {
             let change = {
                 let state = self.states[0].read().unwrap();
                 if !state.has_valid_lease() {
@@ -844,9 +895,33 @@ impl Engine {
         .unwrap();
         let (disk, rx) = mpsc::unbounded_channel();
         std::thread::spawn(move || batcher(&mut wal, checkpoints, rx));
+        // WAL replay starts with the original voter list even if --peers changed.
+        let original = memberships[0].clone();
+        let mut slots = vec![None; n];
         let mut bootstrap = vec![];
         for (i, store) in stores.into_iter().enumerate() {
             let recovered = seq[i] != 0 || store.first_index().unwrap() != 1;
+            if i > 0 && !recovered && !cfg.join && !original.members.is_empty() {
+                let m = &mut memberships[i];
+                let control = states[0].read().unwrap();
+                if let Some(t) = &control.topology {
+                    m.members = t.shards[i]
+                        .voters
+                        .iter()
+                        .filter_map(|id| original.members.iter().find(|p| p.id == *id).cloned())
+                        .collect();
+                } else {
+                    m.members.clone_from(&original.members);
+                    m.members.rotate_left((i - 1) % original.members.len());
+                    if cfg.replication_factor > 0 {
+                        m.members.truncate(cfg.replication_factor);
+                    }
+                }
+            }
+            if i > 0 && cfg.replication_factor > 0 && !memberships[i].contains(cfg.id) {
+                continue;
+            }
+            slots[i] = Some(groups[i % count].len());
             if !recovered {
                 seq[i] = 1;
                 bootstrap.push((
@@ -906,6 +981,7 @@ impl Engine {
             (0..count).map(|_| mpsc::unbounded_channel()).unzip();
         persist(&disk, bootstrap).await;
         let e = Arc::new(Self {
+            slots,
             memberships: RwLock::new(memberships),
             changes: Default::default(),
             cfg,
@@ -953,7 +1029,9 @@ impl Engine {
             tokio::spawn(e.clone().sweep(s3));
         }
         for (gs, input) in workers {
-            tokio::spawn(worker(e.clone(), gs, input));
+            if !gs.is_empty() {
+                tokio::spawn(worker(e.clone(), gs, input));
+            }
         }
         let coordinator = e.clone();
         tokio::spawn(async move {
@@ -1001,7 +1079,69 @@ impl Engine {
             .unwrap()
     }
 
+    fn is_local_shard(&self, i: usize) -> bool {
+        self.slots[i].is_some()
+    }
+
+    fn shard_voters(&self, i: usize) -> Vec<u64> {
+        if let Some(p) = self.states[0]
+            .read()
+            .unwrap()
+            .topology
+            .as_ref()
+            .and_then(|t| t.shards.iter().find(|p| p.shard as usize == i))
+        {
+            return p.voters.clone();
+        }
+        self.memberships.read().unwrap()[i].placement(i).voters
+    }
+
+    pub fn topology_json(&self) -> String {
+        let state = self.states[0].read().unwrap();
+        let topology = state.topology.clone().unwrap_or_else(|| Topology {
+            version: 0,
+            shards: self
+                .memberships
+                .read()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, m)| m.placement(i))
+                .collect(),
+        });
+        let version = topology.version;
+        let shards = topology
+            .shards
+            .into_iter()
+            .map(|ShardPlacement { shard, voters }| {
+                let leader = self.leaders[shard as usize].load(Ordering::Relaxed);
+                format!(r#"{{"shard":{shard},"voters":{voters:?},"leader":{leader}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"version":{version},"shards":[{shards}]}}"#)
+    }
+
     async fn call(&self, i: usize, c: Command, forwarded: bool) -> Reply {
+        if !self.is_local_shard(i) {
+            if forwarded {
+                return Err(unavailable());
+            }
+            let mut voters = self.shard_voters(i);
+            let hint = self.leaders[i].load(Ordering::Relaxed);
+            voters.sort_by_key(|&id| id != hint);
+            for target in voters.into_iter().filter(|&id| id != self.cfg.id) {
+                match self.try_remote(target, 1, i, c.encode_to_vec()).await? {
+                    Err((14, _)) => continue,
+                    Ok(data) => {
+                        self.leaders[i].store(target, Ordering::Relaxed);
+                        return Ok(data);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Err(unavailable());
+        }
         self.ensure_hot_for_command(i, &c).await?;
         if c.is_read() {
             let state = self.hot_read(i, &c).await?;
@@ -1046,17 +1186,25 @@ impl Engine {
     }
 
     async fn remote(&self, to: u64, kind: u8, i: usize, data: Vec<u8>) -> Reply {
+        self.try_remote(to, kind, i, data).await?
+    }
+
+    // An outer error means the peer may already have committed the write.
+    async fn try_remote(&self, to: u64, kind: u8, i: usize, data: Vec<u8>) -> Result<Reply, Error> {
         let (peer, mut connected) = {
             let peers = self.peers.read().unwrap();
-            let handle = peers.get(&to).ok_or_else(unavailable)?;
+            let Some(handle) = peers.get(&to) else {
+                return Ok(Err(unavailable()));
+            };
             (handle.rpc_tx.clone(), handle.connected.clone())
         };
         if !*connected.borrow_and_update() {
-            return Err(unavailable());
+            return Ok(Err(unavailable()));
         }
         let id = self.id();
         // Queueing and waiting for the reply share one deadline. Register the
         // waiter before publishing the packet so a fast reply cannot race it.
+        let mut sent = false;
         let request = async {
             let permit = peer.reserve().await.map_err(|_| unavailable())?;
             let (tx, rx) = oneshot::channel();
@@ -1068,18 +1216,20 @@ impl Engine {
                 }
                 self.waiting.lock().unwrap().insert(id, tx);
                 permit.send(packet(id, kind, i, &data));
+                sent = true;
             }
-            rx.await.map_err(|_| unavailable())?
+            rx.await.map_err(|_| unavailable())
         };
-        // A dead peer cannot answer. Let the caller retry through the new
-        // leader without replaying a possibly committed write ourselves.
         let mut changes = connected.clone();
         let result = tokio::select! {
-            result = timeout(FORWARD_TIMEOUT, request) => result.unwrap_or_else(|_| Err(unavailable())),
+            result = timeout(FORWARD_TIMEOUT, request) => result.map_err(|_| unavailable()).and_then(|r| r),
             _ = changes.changed() => Err(unavailable()),
         };
         self.waiting.lock().unwrap().remove(&id);
-        result
+        match result {
+            Err(err) if !sent => Ok(Err(err)),
+            result => result,
+        }
     }
 
     fn local_leases(&self) -> LeaseLeasesResponse {
@@ -1091,6 +1241,13 @@ impl Engine {
             .filter_map(|(&id, grant)| {
                 (grant.claim.is_none() && grant.lease.remaining() > 0).then_some(LeaseStatus { id })
             })
+            .chain(
+                self.bound
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .map(|&id| LeaseStatus { id }),
+            )
             .collect();
         LeaseLeasesResponse {
             header: header(1),
@@ -1107,15 +1264,6 @@ impl Engine {
                 LeaseLeasesResponse::decode(data.as_slice())
                     .map_err(|_| unavailable())?
                     .leases,
-            )
-        }
-        for s in &self.states {
-            out.leases.extend(
-                s.read()
-                    .unwrap()
-                    .leases
-                    .keys()
-                    .map(|&id| LeaseStatus { id }),
             )
         }
         out.leases.sort_by_key(|l| l.id);
@@ -1206,11 +1354,11 @@ impl Engine {
             op: Some(op),
             ..Default::default()
         };
-        if serializable {
+        if serializable && self.is_local_shard(i) {
             return self.hot_read(i, &c).await?.read(&c);
         }
         for id in leases {
-            if self.states[i].read().unwrap().leases.contains_key(&id) {
+            if self.locate(id) == Some(i) {
                 continue;
             }
             let node = self.creator(id);
@@ -1247,13 +1395,38 @@ impl Engine {
         let mut shard = self.locate(id);
         if shard.is_none() {
             let node = self.creator(id);
-            if !local && node != self.cfg.id {
-                return self.remote(node, 3, 0, c.encode_to_vec()).await;
+            if !local && !self.grants.lock().unwrap().contains_key(&id) {
+                // A remote binding can outlive the creator's reservation or a restart.
+                let mut peers = vec![];
+                if node != self.cfg.id {
+                    peers.push(node);
+                }
+                if self.cfg.replication_factor > 0 {
+                    peers.extend(
+                        self.peers
+                            .read()
+                            .unwrap()
+                            .keys()
+                            .copied()
+                            .filter(|&p| p != node),
+                    );
+                }
+                for peer in peers {
+                    match self.remote(peer, 3, 0, c.encode_to_vec()).await {
+                        Err((5, _)) => continue,
+                        result => return result,
+                    }
+                }
+                return Err(missing());
             }
             let mut g = self.grants.lock().unwrap();
             let grant = g.get(&id).ok_or_else(missing)?;
             let l = &grant.lease;
-            if let Some(claim) = grant.claim.as_ref().filter(|_| !c.renew) {
+            if let Some(claim) = grant
+                .claim
+                .as_ref()
+                .filter(|claim| !c.renew || !self.is_local_shard(claim.shard))
+            {
                 shard = Some(claim.shard)
             } else {
                 if l.remaining() == 0 {
@@ -1385,7 +1558,7 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
         }
         if kind == 0 {
             let m = Message::decode(data.as_slice())?;
-            if m.to == e.cfg.id && m.from == peer {
+            if m.to == e.cfg.id && m.from == peer && e.is_local_shard(i) {
                 e.send(i, Input::Raft(Box::new(m)))
             }
             continue;
@@ -1641,11 +1814,9 @@ impl Group {
     fn tick(&mut self, e: &Engine) {
         if self.id == 0 {
             e.grants.lock().unwrap().retain(|_, grant| {
-                if grant
-                    .claim
-                    .as_ref()
-                    .is_some_and(|c| c.claimed_at.elapsed() >= FORWARD_TIMEOUT)
-                {
+                if grant.claim.as_ref().is_some_and(|c| {
+                    e.is_local_shard(c.shard) && c.claimed_at.elapsed() >= FORWARD_TIMEOUT
+                }) {
                     grant.claim = None;
                 }
                 grant.lease.remaining() > 0
@@ -2085,7 +2256,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
         }
         let mut revokes: HashMap<usize, (Vec<i64>, Vec<Response>)> = HashMap::new();
         for (i, msg) in batch {
-            let slot = i / e.workers.len();
+            let slot = e.slots[i].unwrap();
             let g = &mut groups[slot];
             match msg {
                 Input::Persisted(number) => g.persisted(&e, number).await,
@@ -2444,6 +2615,7 @@ mod tests {
             peers: std::collections::BTreeMap::from([(1, addr)]),
             clients: Default::default(),
             shards: 1,
+            replication_factor: 0,
             retain: 2,
             quota: 64,
             join: false,
@@ -2818,9 +2990,11 @@ mod tests {
         path: &std::path::Path,
         peers: &mut std::collections::BTreeMap<u64, String>,
         shards: usize,
+        nodes: u64,
+        replication_factor: usize,
     ) -> Vec<Arc<Engine>> {
         let mut listeners = vec![];
-        for id in 1..=3 {
+        for id in 1..=nodes {
             let l = TcpListener::bind(peers.get(&id).map(String::as_str).unwrap_or("127.0.0.1:0"))
                 .await
                 .unwrap();
@@ -2838,6 +3012,7 @@ mod tests {
                         peers: peers.clone(),
                         clients: Default::default(),
                         shards,
+                        replication_factor,
                         retain: 10,
                         quota: 64,
                         join: false,
@@ -2857,9 +3032,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sparse_cluster_routes_all_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = start_cluster(dir.path(), &mut Default::default(), 16, 6, 3).await;
+        let first = &nodes[0];
+        timeout(Duration::from_secs(15), async {
+            while nodes.iter().any(|e| {
+                e.states[0].read().unwrap().topology.is_none()
+                    || e.peers
+                        .read()
+                        .unwrap()
+                        .values()
+                        .any(|p| !*p.connected.borrow())
+                    || (0..16)
+                        .any(|i| e.is_local_shard(i) && e.leaders[i].load(Ordering::Relaxed) == 0)
+            }) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut rows = vec![];
+        for i in 0..16 {
+            let voters: Vec<u64> = if i == 0 {
+                (1..=6).collect()
+            } else {
+                (0..3).map(|j| ((i - 1 + j) % 6 + 1) as u64).collect()
+            };
+            for node in &nodes {
+                assert_eq!(node.is_local_shard(i), voters.contains(&node.cfg.id));
+                assert_eq!(node.shard_voters(i), voters);
+            }
+            let key = (0..)
+                .map(|n| format!("/keyspaces/tidb/{n}/key").into_bytes())
+                .find(|k| shard_for_key(k, 16) == i)
+                .unwrap();
+            let id = first
+                .grant(LeaseGrantRequest { id: 0, ttl: 60 })
+                .unwrap()
+                .id;
+            let put = |value| RequestOp {
+                request_put: Some(PutRequest {
+                    key: key.clone(),
+                    value: vec![value],
+                    lease: id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            first.execute(put(1)).await.unwrap();
+            let leader = first.leaders[i].load(Ordering::Relaxed);
+            assert!(voters.contains(&leader));
+            assert_eq!(
+                nodes[leader as usize - 1].leaders[i].load(Ordering::Relaxed),
+                leader
+            );
+            rows.push(format!(
+                r#"{{"shard":{i},"voters":{voters:?},"leader":{leader}}}"#
+            ));
+            let cas = RequestOp {
+                request_txn: Some(TxnRequest {
+                    compare: vec![Compare {
+                        key: key.clone(),
+                        version: 1,
+                        ..Default::default()
+                    }],
+                    success: vec![put(2)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let data = first.execute(cas).await.unwrap();
+            assert!(TxnResponse::decode(data.as_slice()).unwrap().succeeded);
+            let get = |serializable| RequestOp {
+                request_range: Some(RangeRequest {
+                    key: key.clone(),
+                    serializable,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            for node in [first, &nodes[5]] {
+                let data = node.execute(get(false)).await.unwrap();
+                assert_eq!(
+                    RangeResponse::decode(data.as_slice()).unwrap().kvs[0].value,
+                    [2]
+                );
+            }
+            if !first.is_local_shard(i) {
+                let data = first.execute(get(true)).await.unwrap();
+                assert_eq!(
+                    RangeResponse::decode(data.as_slice()).unwrap().kvs[0].value,
+                    [2]
+                );
+            }
+            if i == 2 {
+                sleep(FORWARD_TIMEOUT + TICK * 2).await;
+                let mut lookup = keep_alive(id);
+                lookup.lookup.as_mut().unwrap().keys = true;
+                let data = first.lease(lookup, false).await.unwrap();
+                assert_eq!(
+                    LeaseTimeToLiveResponse::decode(data.as_slice())
+                        .unwrap()
+                        .keys,
+                    std::slice::from_ref(&key)
+                );
+                first.grants.lock().unwrap().remove(&id);
+            }
+            first.lease(keep_alive(id), false).await.unwrap();
+            let data = first.list().await.unwrap();
+            assert!(LeaseLeasesResponse::decode(data.as_slice())
+                .unwrap()
+                .leases
+                .iter()
+                .any(|l| l.id == id));
+            first
+                .execute(RequestOp {
+                    request_delete_range: Some(DeleteRangeRequest {
+                        key: key.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            first
+                .lease(
+                    Command {
+                        revoke: vec![id],
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            let data = first.execute(get(false)).await.unwrap();
+            assert!(RangeResponse::decode(data.as_slice())
+                .unwrap()
+                .kvs
+                .is_empty());
+        }
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /admin/topology HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut stream: Socket = Box::new(server);
+        crate::admin(first, &mut stream).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            response.split_once("\r\n\r\n").unwrap().1,
+            format!(r#"{{"version":1,"shards":[{}]}}"#, rows.join(","))
+        );
+    }
+
+    #[tokio::test]
     async fn reconciles_interrupted_membership_change() {
         let dir = tempfile::tempdir().unwrap();
-        let nodes = start_cluster(dir.path(), &mut Default::default(), 3).await;
+        let nodes = start_cluster(dir.path(), &mut Default::default(), 3, 3, 0).await;
         timeout(Duration::from_secs(15), async {
             let leader = loop {
                 if let Some(node) = nodes
@@ -2922,7 +3254,7 @@ mod tests {
         peers: &mut std::collections::BTreeMap<u64, String>,
         restart: bool,
     ) {
-        let engines = start_cluster(path, peers, 1).await;
+        let engines = start_cluster(path, peers, 1, 3, 0).await;
         let key = b"test".to_vec();
         let read = Command {
             op: Some(RequestOp {

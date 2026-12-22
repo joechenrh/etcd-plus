@@ -25,6 +25,7 @@ struct Config {
     peers: BTreeMap<u64, String>,
     clients: BTreeMap<u64, String>,
     shards: usize,
+    replication_factor: usize,
     retain: usize,
     quota: usize,
 }
@@ -117,6 +118,7 @@ fn main() {
         dir: flag("data-dir", "data").into(),
         peers: addresses(flag("peers", &format!("{id}={peer}"))),
         clients: addresses(flag("client-peers", &format!("{id}={client}"))),
+        replication_factor: flag("replication-factor", "0").parse().unwrap(),
         shards: flag("shards", "16").parse().unwrap(),
         retain: flag("retain-revisions", "1000").parse().unwrap(),
         quota: flag("max-inflight-per-ks", "64").parse().unwrap(),
@@ -136,6 +138,7 @@ fn main() {
     assert!(args.is_empty(), "unknown flags: {args:?}");
     assert!(
         cfg.shards > 0
+            && cfg.replication_factor <= cfg.peers.len()
             && cfg.peers.contains_key(&id)
             && cfg.peers.keys().all(|i| (1..=65535).contains(i))
     );
@@ -207,6 +210,7 @@ async fn admin(engine: &multiraft::Engine, stream: &mut tls::Socket) -> std::io:
             content = "text/plain; version=0.0.4";
             metrics::render(engine.leader_count()).into()
         }
+        (Some("GET"), Some("/admin/topology")) => engine.topology_json().into(),
         (Some("GET"), Some("/admin/info")) => format!(r#"{{"shards":{shards}}}"#).into(),
         (Some("GET"), Some(path)) if path.split('?').next() == Some("/admin/snapshot") => {
             content = "application/octet-stream";

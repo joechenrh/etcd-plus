@@ -112,6 +112,23 @@ impl Lease {
     }
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct ShardPlacement {
+    #[prost(uint32, tag = "1")]
+    pub shard: u32,
+    #[prost(uint64, repeated, tag = "2")]
+    pub voters: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Topology {
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub shards: Vec<ShardPlacement>,
+}
+
+const TOPOLOGY_KEY: &str = "/_etcd_plus/topology";
 const INTENT_KEY: &str = "/_etcd_plus/membership/intent";
 
 #[derive(Clone, PartialEq, Message)]
@@ -142,6 +159,8 @@ pub struct Command {
     pub change: Option<raft::eraftpb::ConfChange>,
     #[prost(message, optional, tag = "11")]
     pub intent: Option<ReconfigIntent>,
+    #[prost(message, optional, tag = "12")]
+    pub topology: Option<Topology>,
 }
 
 impl RequestOp {
@@ -481,6 +500,7 @@ pub struct Shard {
     pub eviction_guard: Arc<()>,
     other: Arc<BTreeMap<Vec<u8>, History>>,
     pub leases: Leases,
+    pub topology: Option<Topology>,
     pub intent: Option<Arc<ReconfigIntent>>,
     hub: WatchHub,
     changes: Vec<Arc<Event>>,
@@ -1031,6 +1051,13 @@ impl Shard {
         need_reply: bool,
         dispatches: &mut Vec<Dispatch>,
     ) -> Reply {
+        if let Some(topo) = &c.topology {
+            if topo.version != self.topology.as_ref().map_or(1, |old| old.version + 1) {
+                return Err((14, "topology changed concurrently".into()));
+            }
+            self.topology = Some(topo.clone());
+            return Ok(vec![]);
+        }
         if let Some(intent) = &c.intent {
             // Concurrent coordinators may have built targets from the same previous intent.
             if intent.version != self.intent.as_ref().map_or(1, |old| old.version + 1) {
@@ -1237,6 +1264,7 @@ impl Shard {
     // Freeze the maps here and enumerate hot events and cold ranges off the Raft worker.
     pub fn capture(&self) -> Captured {
         Captured {
+            topology: self.topology.clone(),
             intent: self.intent.clone(),
             buckets: self.buckets.clone(),
             other: self.other.clone(),
@@ -1266,6 +1294,10 @@ impl Shard {
                 .count() as u64,
             Ordering::Relaxed,
         );
+        s.topology = img
+            .internal
+            .get(TOPOLOGY_KEY)
+            .map(|data| Topology::decode(data.as_slice()).unwrap());
         s.intent = img
             .internal
             .get(INTENT_KEY)
@@ -1318,6 +1350,7 @@ impl Shard {
 }
 
 pub struct Captured {
+    topology: Option<Topology>,
     intent: Option<Arc<ReconfigIntent>>,
     buckets: Buckets,
     other: Arc<BTreeMap<Vec<u8>, History>>,
@@ -1332,6 +1365,11 @@ impl Captured {
         load: impl FnMut(&ColdStub) -> Result<Vec<u8>, Error>,
     ) -> Result<Image, Error> {
         self.image.membership = Some(membership);
+        if let Some(topo) = self.topology.take() {
+            self.image
+                .internal
+                .insert(TOPOLOGY_KEY.into(), topo.encode_to_vec());
+        }
         if let Some(intent) = self.intent.take() {
             self.image
                 .internal
@@ -1440,6 +1478,17 @@ mod tests {
             ..Default::default()
         };
         state.apply(&cmd, true, &mut vec![]).unwrap();
+        let placement = Command {
+            topology: Some(Topology {
+                version: 1,
+                shards: vec![ShardPlacement {
+                    shard: 0,
+                    voters: vec![1],
+                }],
+            }),
+            ..Default::default()
+        };
+        state.apply(&placement, true, &mut vec![]).unwrap();
         assert_eq!(state.rev, 1);
         assert!(state.select(INTENT_KEY.as_bytes(), &[], 1).is_empty());
         assert!(state.capture().image().internal.is_empty());
@@ -1450,6 +1499,11 @@ mod tests {
             .encode_to_vec();
         let mut restored = Shard::new(2);
         restored.restore(Image::decode(data.as_slice()).unwrap());
+        assert_eq!(restored.topology, placement.topology);
+        assert_eq!(
+            restored.apply(&placement, true, &mut vec![]),
+            Err((14, "topology changed concurrently".into()))
+        );
         assert_eq!(restored.intent.as_deref(), cmd.intent.as_ref());
         assert!(restored.apply(&cmd, true, &mut vec![]).is_err());
     }
