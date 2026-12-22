@@ -4,7 +4,7 @@
 
 [etcd-plus](https://github.com/joechenrh/etcd-plus) replaces a single-Raft-group etcd cluster for multi-tenant metadata workloads where thousands of independent keyspaces share the same cluster hardware. By sharding keyspaces across independent `raft-rs` groups, sharing a preallocated `fdatasync` WAL, and terminating gRPC on an event-driven `tokio + h2` runtime, `etcd-plus` fits far more connections and keyspaces onto the same 3-node footprint.
 
-- **High connection & tenant density:** At 12,000 TCP connections (4,000 dedicated clients), `etcd-plus` uses **83% less peak RSS** (411 MiB vs 2,423 MiB, **5.9× density**) and **51% less server CPU** than etcd v3.5.10.
+- **High connection & tenant density:** At 12,000 TCP connections (4,000 dedicated clients), `etcd-plus` uses **83% less peak RSS** (405 MiB vs 2,441 MiB, **6.0× density**) and **54% less server CPU** than etcd v3.5.10.
 - **Multi-keyspace isolation:** Hosts 10,000+ concurrent keyspaces on 16 independent Raft shards (leaders balanced across all nodes) with per-keyspace in-flight write quotas.
 - **etcd v3 compatibility:** Passes **113/113 differential checks** against embedded etcd v3.5.10 through both leader and follower endpoints (transparent forwarding).
 - **Production ops built in:** Client TLS & peer mTLS with certificate hot-reload, Prometheus `/metrics`, dynamic `MemberAdd`/`MemberRemove`/`--join` with shard-0 auto-reconciliation, and S3/MinIO backup & clean-cluster restore (`metabackup`).
@@ -53,9 +53,9 @@ Every node runs the same single-process Rust binary (`etcd-plus`). Clients can c
 
 ### Key Design Choices
 1. **Multi-Raft on the same 3 nodes (16 shards by default):** Leaders are spread evenly across all 3 nodes so every replica contributes read/write capacity, while Raft consensus traffic uses a dedicated high-priority peer channel isolated from forwarded client RPCs.
-2. **Shared preallocated WAL + group commit:** All shards share one segmented 16 MiB `fallocate`-preallocated WAL flushed on a dedicated OS thread with `fdatasync`, avoiding per-shard fsync amplification and keeping Tokio async workers non-blocking.
+2. **Shared preallocated WAL + async Ready pipeline:** All shards share one segmented 16 MiB `fallocate`-preallocated WAL flushed on a dedicated OS thread with `fdatasync`. Workers use `raft-rs` async Ready (`advance_append_async` / `on_persist_ready`) so Raft workers never block on disk sync and naturally coalesce writes across shards.
 3. **0-RTT leader lease reads & serializable follower reads:** Leaders with fresh quorum confirmation serve linearizable reads directly from `RwLock`-guarded two-level keyspace MVCC buckets without a network `ReadIndex`; `RangeRequest.serializable` reads execute locally on followers.
-4. **Lazy lease binding & batched renewals/revocations:** Unattached leases live in memory with zero WAL writes; the first attaching `Put`/`Txn` binds the lease to its keyspace shard. Concurrent bound renewals and expirations coalesce into per-shard `BatchRenew` / `BatchRevoke` entries with generation checks.
+4. **Lazy lease binding & zero-WAL leader renewals:** Unattached leases live in memory with zero WAL writes; the first attaching `Put`/`Txn` binds the lease to its keyspace shard. Bound `LeaseKeepAlive` renewals run on the shard leader with zero Raft/WAL writes, serialized against leader-driven expiration via an atomic `expiring` fence.
 5. **Bounded zero-clone watch fan-out:** Committed events are shared via `Arc<Event>` and dispatched after releasing the shard write lock into bounded per-stream queues (`1,024` responses; slow consumers are closed with `ResourceExhausted`).
 
 ---
@@ -66,16 +66,16 @@ Measured on a single Linux host with **3 server nodes × 2 CPUs each** (`taskset
 
 | Workload | Metric | etcd v3.5.10 | etcd-plus | Delta |
 |---|---|---:|---:|---:|
-| **Dedicated 4,000 clients**<br>(`perks-4000`, 12,000 TCP, 500 CAS/s) | Peak RSS | 2,423 MiB | **411 MiB** | **-83% (5.9×)** |
-| | Server CPU | 566 µs/op | **275 µs/op** | **-51% (2.1×)** |
-| | Read p99 | 11.7 ms | **1.6 ms** | **7.5× faster** |
-| | CAS p50 / p99 | 1.2 / **11.4 ms** | **0.9** / 316.2 ms | lower p50, higher p99* |
-| **Shared 10,000 keyspaces**<br>(`multiks-10000`, 32 conns, 2,000 CAS/s, 1k revoke) | Peak RSS | 397 MiB | **197 MiB** | **-50% (2.0×)** |
-| | Read p50 / p99 | 5.4 / 76.2 ms | **0.4 / 10.0 ms** | **7.6× faster p99** |
-| | CAS p50 / p99 | 4.1 / **107.6 ms** | **1.6** / 276.4 ms | **2.6× faster p50** |
-| | Revoke storm (1,000) | 168 ms | **42 ms** | **4.0× faster** |
+| **Dedicated 4,000 clients**<br>(`perks-4000`, 12,000 TCP, 500 CAS/s) | Peak RSS | 2,441 MiB | **405 MiB** | **-83% (6.0×)** |
+| | Server CPU | 584 µs/op | **267 µs/op** | **-54% (2.2×)** |
+| | Read p99 | 39.3 ms | **1.2 ms** | **33× faster** |
+| | CAS p50 / p99 | 1.3 / 115.3 ms | **0.7 / 90.3 ms** | **1.9× p50, -22% p99** |
+| **Shared 10,000 keyspaces**<br>(`multiks-10000`, 32 conns, 2,000 CAS/s, 1k revoke) | Peak RSS | 537 MiB | **187 MiB** | **-65% (2.9×)** |
+| | Read p50 / p99 | 13.3 / 289.9 ms | **0.4 / 101.0 ms** | **33× p50, 2.9× p99** |
+| | CAS p50 / p99 | 11.1 / 322.1 ms | **1.1 / 152.1 ms** | **10× p50, 2.1× p99** |
+| | Revoke storm (1,000) | 270 ms | **71 ms** | **3.8× faster** |
 
-> \* Single-host shared-disk runs show noticeable CAS p99 variance (e.g. `perks-4000` CAS p99 ranged from 9 ms to 316 ms across runs). See [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for all five workloads, 60-second soak results (90k CAS + 240k reads, 0 errors, WAL reclamation verified), and 4 fault-injection scenarios.
+> See [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for all five workloads, 60-second soak results, and 4 fault-injection scenarios (`rolling`, `crash`, `isolation`, `expiry` — all passing in [docs/eval-faults-rust.json](docs/eval-faults-rust.json)).
 
 ---
 
