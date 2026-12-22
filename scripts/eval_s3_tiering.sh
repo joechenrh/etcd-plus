@@ -47,6 +47,21 @@ wait_metric() {
     echo "node $node timed out waiting for $name >= $min" >&2
     return 1
 }
+wait_checkpoints() {
+    local total i
+    for _ in {1..60}; do
+        for i in 1 2 3; do kill -0 "${nodes[$i]}"; done
+        total=$(curl -fs --max-time 2 'http://127.0.0.1:2930[1-3]/metrics' |
+            awk '$1 == "etcd_plus_s3_checkpoints_total{result=\"ok\"}" {sum += $2} END {print sum+0}')
+        if ((total >= 2)); then
+            echo "$total checkpoints uploaded across the cluster"
+            return
+        fi
+        sleep 0.25
+    done
+    echo "timed out waiting for both shard checkpoints" >&2
+    return 1
+}
 go build -o "$tmp/probe" ./scripts/tiering_probe
 scripts/build_etcd_plus.sh "$tmp/etcd-plus"
 export MINIO_ROOT_USER=backupadmin MINIO_ROOT_PASSWORD=backupsecret
@@ -61,12 +76,12 @@ for i in 0 1; do
     curl -fs --max-time 8 --retry 5 --retry-all-errors "http://127.0.0.1:29301/admin/snapshot?shard=$i" -o /dev/null
 done
 "$tmp/probe" seed 127.0.0.1:29101
+wait_checkpoints
 sleep 4
 wait_metric 1 cold_keyspaces 128
 wait_metric 1 cold_evictions_total 128
 "$tmp/probe" update 127.0.0.1:29101
 wait_metric 1 cold_rehydrations_total 128
-wait_metric 3 's3_checkpoints_total{result="ok"}' 4
 kill "${nodes[3]}"
 wait "${nodes[3]}" || true
 unset 'nodes[3]'

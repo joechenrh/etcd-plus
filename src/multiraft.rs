@@ -157,8 +157,8 @@ fn snapshot_data(
     }
 }
 
-fn checkpoint_key(node: u64, shard: usize) -> String {
-    format!("checkpoints/node-{node}/shard-{shard}/latest.snap")
+fn checkpoint_key(shard: usize) -> String {
+    format!("checkpoints/shard-{shard}/latest.snap")
 }
 
 fn write_snapshot(dir: &std::path::Path, id: usize, bytes: &[u8]) -> io::Result<()> {
@@ -181,12 +181,12 @@ fn save_snapshot(
     id: u32,
     mut record: Record,
     captured: Option<(Captured, Membership)>,
+    upload_to_s3: bool,
 ) -> oneshot::Receiver<Option<EncodedSnapshot>> {
     let dir = e.cfg.dir.join("snap");
     let disk = e.disk.clone();
     let (tx, rx) = oneshot::channel();
     let s3 = e.cfg.s3.clone();
-    let node = e.cfg.id;
     let upload = e.uploads[id as usize].clone();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -203,28 +203,44 @@ fn save_snapshot(
             }
         }
         let index = snap.get_metadata().index;
-        let snap_bytes = record.encode_to_vec();
-        let result = write_snapshot(&dir, id as usize, &snap_bytes);
+        let result = write_snapshot(&dir, id as usize, &record.encode_to_vec());
         metrics::SNAPSHOTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
         result.unwrap();
         let _ = disk.send(Write::Checkpoint(id, record.seq));
-        let _ = tx.send(Some((index, Arc::new(record.snap.unwrap().data))));
-        if let Some(s3) = s3 {
-            upload.scheduled.fetch_max(index, Ordering::Relaxed);
-            handle.spawn(async move {
-                let mut uploaded = upload.uploaded.lock().await;
-                if index <= *uploaded || index < upload.scheduled.load(Ordering::Relaxed) {
-                    return;
-                }
-                let key = checkpoint_key(node, id as usize);
-                let result = s3.put_object(&key, &snap_bytes).await;
-                metrics::S3_CHECKPOINTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
-                match result {
-                    Ok(()) => *uploaded = index,
-                    Err(err) => eprintln!("upload {key}: {err}"),
-                }
-            });
-        }
+        let snap = record.snap.unwrap();
+        let Some(s3) = s3.filter(|_| upload_to_s3) else {
+            let _ = tx.send(Some((index, Arc::new(snap.data))));
+            return;
+        };
+        // A clean replica must not inherit the leader's WAL sequence, vote or log suffix.
+        let meta = snap.get_metadata();
+        let shared = Record {
+            seq: 1,
+            hs: Some(HardState {
+                term: meta.term,
+                vote: 0,
+                commit: meta.index,
+            }),
+            snap: Some(snap.clone()),
+            bootstrap: None,
+            entries: vec![],
+        };
+        let _ = tx.send(Some((index, Arc::new(snap.data))));
+        let shared_bytes = shared.encode_to_vec();
+        upload.scheduled.fetch_max(index, Ordering::Relaxed);
+        handle.spawn(async move {
+            let mut uploaded = upload.uploaded.lock().await;
+            if index <= *uploaded || index < upload.scheduled.load(Ordering::Relaxed) {
+                return;
+            }
+            let key = checkpoint_key(id as usize);
+            let result = s3.put_object(&key, &shared_bytes).await;
+            metrics::S3_CHECKPOINTS[result.is_err() as usize].fetch_add(1, Ordering::Relaxed);
+            match result {
+                Ok(()) => *uploaded = index,
+                Err(err) => eprintln!("upload {key}: {err}"),
+            }
+        });
     });
     rx
 }
@@ -842,7 +858,25 @@ impl Engine {
         Ok((rev, data.slice(8..)))
     }
 
-    async fn restore_checkpoints(cfg: &Config, dir: &std::path::Path) -> io::Result<()> {
+    fn initial_members(
+        initial: &Membership,
+        shard: usize,
+        replication_factor: usize,
+    ) -> Vec<PeerInfo> {
+        let mut members = initial.members.clone();
+        let offset = (shard - 1) % members.len();
+        members.rotate_left(offset);
+        if replication_factor > 0 {
+            members.truncate(replication_factor);
+        }
+        members
+    }
+
+    async fn restore_checkpoints(
+        cfg: &Config,
+        dir: &std::path::Path,
+        initial: &Membership,
+    ) -> io::Result<()> {
         for entry in fs::read_dir(&cfg.dir)?.chain(fs::read_dir(dir)?) {
             let path = entry?.path();
             if path
@@ -855,7 +889,16 @@ impl Engine {
         let s3 = cfg.s3.as_ref().unwrap();
         let mut restored = Vec::new();
         for i in 0..cfg.shards {
-            let key = checkpoint_key(cfg.id, i);
+            // Shard zero is the control group and includes every peer.
+            if i > 0
+                && cfg.replication_factor > 0
+                && !Self::initial_members(initial, i, cfg.replication_factor)
+                    .iter()
+                    .any(|p| p.id == cfg.id)
+            {
+                continue;
+            }
+            let key = checkpoint_key(i);
             if let Some(bytes) = s3.get_object(&key).await? {
                 if Record::decode(bytes.as_slice())?.snap.is_none() {
                     return Err(io::Error::new(
@@ -907,7 +950,7 @@ impl Engine {
         fs::create_dir_all(&dir).unwrap();
         fs::File::open(&cfg.dir).unwrap().sync_all().unwrap();
         if cfg.s3_restore {
-            Self::restore_checkpoints(&cfg, &dir)
+            Self::restore_checkpoints(&cfg, &dir, &initial)
                 .await
                 .expect("S3 checkpoint restore failed");
         }
@@ -992,11 +1035,7 @@ impl Engine {
                         .filter_map(|id| original.members.iter().find(|p| p.id == *id).cloned())
                         .collect();
                 } else {
-                    m.members.clone_from(&original.members);
-                    m.members.rotate_left((i - 1) % original.members.len());
-                    if cfg.replication_factor > 0 {
-                        m.members.truncate(cfg.replication_factor);
-                    }
+                    m.members = Self::initial_members(&original, i, cfg.replication_factor);
                 }
             }
             if !recovered && i > 0 && cfg.replication_factor > 0 && !memberships[i].contains(cfg.id)
@@ -2253,6 +2292,7 @@ impl Group {
                 self.id,
                 record,
                 Some((capture, self.membership.clone())),
+                self.leader(),
             ));
         }
     }
@@ -2284,7 +2324,7 @@ impl Group {
             snap: Some(s.clone()),
             ..Default::default()
         };
-        self.snapshotting = Some(save_snapshot(e, self.id, record, None));
+        self.snapshotting = Some(save_snapshot(e, self.id, record, None, false));
         false
     }
 
@@ -2897,10 +2937,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cold_mvcc_and_snapshot() {
-        let (endpoint, store) = mock_s3::start().await;
-        let s3 = S3Client::new(crate::s3::S3Config {
+    fn test_s3(endpoint: String) -> S3Client {
+        S3Client::new(crate::s3::S3Config {
             endpoint,
             bucket: "bucket".into(),
             prefix: String::new(),
@@ -2909,7 +2947,76 @@ mod tests {
             secret_key: "test".into(),
             session_token: None,
         })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_checkpoint_excludes_local_raft_state() {
+        let (endpoint, _) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.s3 = Some(s3.clone());
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let mut snap = Snapshot::default();
+        snap.mut_metadata().index = 10;
+        snap.mut_metadata().term = 2;
+        let local = Record {
+            seq: 44,
+            hs: Some(HardState {
+                term: 3,
+                vote: 1,
+                commit: 11,
+            }),
+            entries: vec![Entry {
+                index: 11,
+                term: 3,
+                ..Default::default()
+            }],
+            snap: Some(snap),
+            bootstrap: None,
+        };
+        save_snapshot(&e, 0, local.clone(), None, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("snap/0.snap")).unwrap(),
+            local.encode_to_vec()
+        );
+        let bytes = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(bytes) = s3
+                    .get_object("checkpoints/shard-0/latest.snap")
+                    .await
+                    .unwrap()
+                {
+                    break bytes;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
         .unwrap();
+        let shared = Record::decode(bytes.as_slice()).unwrap();
+        assert_eq!(shared.seq, 1);
+        assert_eq!(
+            shared.hs,
+            Some(HardState {
+                term: 2,
+                vote: 0,
+                commit: 10
+            })
+        );
+        assert_eq!(shared.snap, local.snap);
+        assert!(shared.entries.is_empty());
+        assert!(shared.bootstrap.is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_mvcc_and_snapshot() {
+        let (endpoint, store) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
         let dir = tempfile::tempdir().unwrap();
         let e = single_node(dir.path(), Some(s3.clone())).await;
         let key = b"/keyspaces/tidb/1/x";

@@ -54,6 +54,10 @@ impl Cluster {
         }
     }
     fn start(&mut self, id: usize, join: bool) {
+        let shards = if self.nodes.len() == 6 { "16" } else { "4" };
+        self.nodes[id - 1] = Some(Node(self.command(id, join, shards).spawn().unwrap()));
+    }
+    fn command(&self, id: usize, join: bool, shards: &str) -> Command {
         let size = self.nodes.len();
         let sparse = size == 6;
         let ids: &[usize] = if sparse {
@@ -72,7 +76,7 @@ impl Cluster {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_etcd-plus"));
         cmd.current_dir(self.dir.path()).args([
             "--shards",
-            if sparse { "16" } else { "4" },
+            shards,
             "--replication-factor",
             if sparse { "3" } else { "0" },
             "--id",
@@ -106,7 +110,7 @@ impl Cluster {
                 }
             }
         }
-        self.nodes[id - 1] = Some(Node(cmd.spawn().unwrap()));
+        cmd
     }
     fn stop(&mut self, id: usize) {
         self.nodes[id - 1] = None
@@ -664,15 +668,9 @@ fn s3_node(c: &Cluster, endpoint: &str, extra: &[&str]) -> Node {
     )
 }
 
-#[tokio::test]
-async fn restore_s3_checkpoint_on_clean_node() {
-    let (endpoint, store) = s3::start().await;
-    let c = Cluster::new(false);
-    let addr = &c.addrs[0];
-    let node = s3_node(&c, &endpoint, &["--checkpoint-interval", "20"]);
-    // The leader's initial no-op occupies index 1.
+async fn seed_checkpoint(addr: &str) -> Vec<(usize, i64)> {
     let mut expected = Vec::new();
-    for i in 1..=19 {
+    for i in 1..=20 {
         let put: PutResponse = call(
             addr,
             "KV/Put",
@@ -685,17 +683,46 @@ async fn restore_s3_checkpoint_on_clean_node() {
         .await;
         expected.push((i, put.header.unwrap().revision));
     }
+    // The initial no-op and topology proposal can both precede index 20.
+    expected.truncate(18);
+    expected
+}
+
+async fn check_checkpoint_metrics(stats: &str, snapshot: &std::path::Path) -> bool {
     timeout(Duration::from_secs(8), async {
         loop {
-            let m = get(TcpStream::connect(&c.addrs[8]).await.unwrap(), "/metrics").await;
-            if m.contains(r#"etcd_plus_s3_checkpoints_total{result="ok"} 1"#) {
-                break;
+            if snapshot.exists() {
+                let m = get(TcpStream::connect(stats).await.unwrap(), "/metrics").await;
+                let leader = m.lines().any(|l| l == "etcd_plus_leader_shards 1");
+                let uploaded = m
+                    .lines()
+                    .any(|l| l == r#"etcd_plus_s3_checkpoints_total{result="ok"} 1"#);
+                if !leader {
+                    assert!(m
+                        .lines()
+                        .any(|l| l == r#"etcd_plus_s3_checkpoints_total{result="ok"} 0"#));
+                    return false;
+                }
+                if uploaded {
+                    return true;
+                }
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn restore_s3_checkpoint_on_clean_node() {
+    let (endpoint, store) = s3::start().await;
+    let c = Cluster::new(false);
+    let addr = &c.addrs[0];
+    let node = s3_node(&c, &endpoint, &["--checkpoint-interval", "20"]);
+    let expected = seed_checkpoint(addr).await;
+    assert!(check_checkpoint_metrics(&c.addrs[8], &c.dir.path().join("data/snap/0.snap")).await);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
     drop(node);
     fs::remove_dir_all(c.dir.path().join("data")).unwrap();
     let node = s3_node(&c, &endpoint, &["--s3-restore"]);
@@ -718,6 +745,61 @@ async fn restore_s3_checkpoint_on_clean_node() {
     drop(node);
     let _node = s3_node(&c, &endpoint, &["--s3-restore"]);
     assert_eq!(read(addr, 1).await.value, b"local");
+    assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn follower_restores_leader_checkpoint() {
+    let (endpoint, store) = s3::start().await;
+    let mut c = Cluster::with_capacity(false, 3);
+    let start = |c: &Cluster, id, restore| {
+        let mut cmd = c.command(id, false, "1");
+        cmd.env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .args([
+                "--s3-endpoint",
+                &endpoint,
+                "--s3-bucket",
+                "bucket",
+                "--checkpoint-interval",
+                "20",
+            ]);
+        if restore {
+            cmd.arg("--s3-restore");
+        }
+        Node(cmd.spawn().unwrap())
+    };
+    for id in 1..=3 {
+        c.nodes[id - 1] = Some(start(&c, id, false));
+    }
+    seed_checkpoint(&c.addrs[0]).await;
+    let mut followers = vec![];
+    for id in 1..=3 {
+        let snapshot = c.dir.path().join(format!("node{id}/snap/0.snap"));
+        if !check_checkpoint_metrics(&c.addrs[6 + id - 1], &snapshot).await {
+            followers.push(id);
+        }
+    }
+    assert_eq!(followers.len(), 2);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    let id = followers[0];
+    // With both peers offline a local read can only succeed from S3.
+    for peer in 1..=3 {
+        c.stop(peer);
+    }
+    fs::remove_dir_all(c.dir.path().join(format!("node{id}"))).unwrap();
+    let _node = start(&c, id, true);
+    let local: RangeResponse = call(
+        &c.addrs[id - 1],
+        "KV/Range",
+        RangeRequest {
+            key: key(1),
+            serializable: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(local.kvs[0].value, [1]);
     assert_eq!(store.gets.load(Ordering::SeqCst), 1);
 }
 

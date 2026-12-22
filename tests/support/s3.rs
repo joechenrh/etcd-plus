@@ -123,7 +123,7 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
                     (body, vec![])
                 };
                 let previous = stats.objects.lock().unwrap().insert(path.into(), object);
-                if path != "/bucket/checkpoints/node-1/shard-0/latest.snap"
+                if path != "/bucket/checkpoints/shard-0/latest.snap"
                     && !path.starts_with("/bucket/test%20prefix/")
                 {
                     assert!(
