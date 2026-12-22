@@ -210,6 +210,40 @@ async fn admin(engine: &multiraft::Engine, stream: &mut tls::Socket) -> std::io:
             content = "text/plain; version=0.0.4";
             metrics::render(engine.leader_count()).into()
         }
+        (Some("POST"), Some(path)) if path.split('?').next() == Some("/admin/rebalance") => {
+            let param = |name: &str| {
+                path.split_once('?')?
+                    .1
+                    .split('&')
+                    .find_map(|p| p.strip_prefix(name))
+            };
+            let args = || {
+                Some((
+                    param("shard=")?.parse().ok()?,
+                    param("from=")?.parse().ok()?,
+                    param("to=")?.parse().ok()?,
+                ))
+            };
+            if let Some((shard, from, to)) = args() {
+                match engine.rebalance(shard, from, to).await {
+                    Ok((version, voters)) => {
+                        format!(r#"{{"shard":{shard},"voters":{voters:?},"version":{version}}}"#)
+                            .into()
+                    }
+                    Err((code, _)) => {
+                        status = if code == 3 {
+                            "400 Bad Request"
+                        } else {
+                            "503 Service Unavailable"
+                        };
+                        bytes::Bytes::new()
+                    }
+                }
+            } else {
+                status = "400 Bad Request";
+                bytes::Bytes::new()
+            }
+        }
         (Some("GET"), Some("/admin/topology")) => engine.topology_json().into(),
         (Some("GET"), Some("/admin/info")) => format!(r#"{{"shards":{shards}}}"#).into(),
         (Some("GET"), Some(path)) if path.split('?').next() == Some("/admin/snapshot") => {

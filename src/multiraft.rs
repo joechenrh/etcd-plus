@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs, io,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
@@ -305,7 +305,7 @@ pub struct Engine {
     rehydrating: Flights,
     pub cfg: Arc<Config>,
     pub states: Vec<Arc<RwLock<Shard>>>,
-    slots: Vec<Option<usize>>,
+    local: Vec<AtomicBool>,
     workers: Vec<Tx<(usize, Input)>>,
     disk: Tx<Write>,
     leaders: Vec<AtomicU64>,
@@ -684,6 +684,72 @@ impl Engine {
         .map_err(|_| unavailable())
     }
 
+    pub async fn rebalance(
+        &self,
+        shard: usize,
+        from: u64,
+        to: u64,
+    ) -> Result<(u64, Vec<u64>), Error> {
+        if shard == 0 || shard >= self.cfg.shards || from == to || self.cfg.replication_factor == 0
+        {
+            return Err(invalid("invalid shard migration"));
+        }
+        let _guard = self.changes.lock().await;
+        if !self.memberships.read().unwrap()[0].contains(to) {
+            return Err(invalid("unknown target"));
+        }
+        let mut topology = self.states[0]
+            .read()
+            .unwrap()
+            .topology
+            .clone()
+            .ok_or_else(unavailable)?;
+        let placement = &mut topology.shards[shard];
+        if placement.voters.contains(&to) {
+            return Err(invalid("target already hosts shard"));
+        }
+        let source = placement
+            .voters
+            .iter_mut()
+            .find(|id| **id == from)
+            .ok_or_else(|| invalid("source does not host shard"))?;
+        *source = to;
+        let target = placement.clone();
+        topology.version += 1;
+        let version = topology.version;
+        self.call(
+            0,
+            Command {
+                topology: Some(topology),
+                ..Default::default()
+            },
+            false,
+        )
+        .await?;
+        timeout(Duration::from_secs(15), async {
+            loop {
+                match self.reconcile_placement(&target).await {
+                    Ok(true) => return Ok((version, target.voters)),
+                    Ok(false) | Err((14, _)) => sleep(Duration::from_millis(20)).await,
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    async fn reconcile_placement(&self, target: &ShardPlacement) -> Result<bool, Error> {
+        let cmd = Command {
+            placement: Some(target.clone()),
+            ..Default::default()
+        };
+        let result = self.call(target.shard as usize, cmd, false).await?;
+        // A configuration proposal acknowledges only one step. A leader
+        // that already matches the placement returns its voter list.
+        Ok(!result.is_empty())
+    }
+
     async fn reconcile(&self) {
         let _guard = self.changes.lock().await;
         let topology = {
@@ -719,6 +785,17 @@ impl Engine {
             };
             if self.call(0, cmd, false).await.is_err() {
                 return;
+            }
+        }
+        if self.cfg.replication_factor > 0 {
+            let current = self.states[0].read().unwrap().topology.clone();
+            if let Some(t) = current {
+                for target in t.shards.iter().skip(1) {
+                    if !self.states[0].read().unwrap().has_valid_lease() {
+                        return;
+                    }
+                    let _ = self.reconcile_placement(target).await;
+                }
             }
         }
         for i in 0..self.managed_shards() {
@@ -897,7 +974,7 @@ impl Engine {
         std::thread::spawn(move || batcher(&mut wal, checkpoints, rx));
         // WAL replay starts with the original voter list even if --peers changed.
         let original = memberships[0].clone();
-        let mut slots = vec![None; n];
+        let local: Vec<_> = (0..n).map(|_| AtomicBool::new(false)).collect();
         let mut bootstrap = vec![];
         for (i, store) in stores.into_iter().enumerate() {
             let recovered = seq[i] != 0 || store.first_index().unwrap() != 1;
@@ -905,6 +982,10 @@ impl Engine {
                 let m = &mut memberships[i];
                 let control = states[0].read().unwrap();
                 if let Some(t) = &control.topology {
+                    // A placement may already name a target that has no snapshot yet.
+                    if cfg.replication_factor > 0 {
+                        continue;
+                    }
                     m.members = t.shards[i]
                         .voters
                         .iter()
@@ -918,10 +999,11 @@ impl Engine {
                     }
                 }
             }
-            if i > 0 && cfg.replication_factor > 0 && !memberships[i].contains(cfg.id) {
+            if !recovered && i > 0 && cfg.replication_factor > 0 && !memberships[i].contains(cfg.id)
+            {
                 continue;
             }
-            slots[i] = Some(groups[i % count].len());
+            local[i].store(true, Ordering::Relaxed);
             if !recovered {
                 seq[i] = 1;
                 bootstrap.push((
@@ -933,55 +1015,21 @@ impl Engine {
                     },
                 ));
             }
-            store.wl().set_conf_state(raft::eraftpb::ConfState {
-                voters: memberships[i].members.iter().map(|p| p.id).collect(),
-                ..Default::default()
-            });
-            let applied = store.first_index().unwrap() - 1;
-            let preferred = cfg.peers.keys().nth(i % cfg.peers.len()) == Some(&cfg.id);
-            let config = raft::Config {
-                id: cfg.id,
-                min_election_tick: if preferred { 20 } else { 30 },
-                max_election_tick: if preferred { 26 } else { 40 },
-                applied,
-                check_quorum: true,
-                pre_vote: true,
-                election_tick: ELECTION_TICKS,
-                heartbeat_tick: 2,
-                max_size_per_msg: 4 << 20,
-                ..Default::default()
-            };
-            let node = RawNode::new(
-                &config,
+            groups[i % count].push(Group::new(
+                &cfg,
+                i,
                 store,
-                &slog::Logger::root(slog::Discard, slog::o!()),
-            )
-            .unwrap();
-            groups[i % count].push(Group {
-                persisting: VecDeque::new(),
-                deferred: None,
-                startup_quiet_until: (!cfg.join && recovered)
-                    .then(|| Instant::now() + TICK * ELECTION_TICKS as u32),
-                id: i as u32,
-                node,
-                state: states[i].clone(),
-                seq: seq[i],
-                applied,
-                last_snap: applied,
-                pending: HashMap::new(),
-                reads: vec![],
-                ack: HashMap::new(),
-                snapshotting: None,
-                cached: None,
-                term: 0,
-                membership: memberships[i].clone(),
-            });
+                states[i].clone(),
+                memberships[i].clone(),
+                seq[i],
+                recovered,
+            ));
         }
         let (workers, inputs): (Vec<_>, Vec<_>) =
             (0..count).map(|_| mpsc::unbounded_channel()).unzip();
         persist(&disk, bootstrap).await;
         let e = Arc::new(Self {
-            slots,
+            local,
             memberships: RwLock::new(memberships),
             changes: Default::default(),
             cfg,
@@ -1029,9 +1077,7 @@ impl Engine {
             tokio::spawn(e.clone().sweep(s3));
         }
         for (gs, input) in workers {
-            if !gs.is_empty() {
-                tokio::spawn(worker(e.clone(), gs, input));
-            }
+            tokio::spawn(worker(e.clone(), gs, input));
         }
         let coordinator = e.clone();
         tokio::spawn(async move {
@@ -1080,7 +1126,7 @@ impl Engine {
     }
 
     fn is_local_shard(&self, i: usize) -> bool {
-        self.slots[i].is_some()
+        self.local[i].load(Ordering::Relaxed)
     }
 
     fn shard_voters(&self, i: usize) -> Vec<u64> {
@@ -1089,7 +1135,7 @@ impl Engine {
             .unwrap()
             .topology
             .as_ref()
-            .and_then(|t| t.shards.iter().find(|p| p.shard as usize == i))
+            .and_then(|t| t.shards.get(i))
         {
             return p.voters.clone();
         }
@@ -1123,24 +1169,46 @@ impl Engine {
     }
 
     async fn call(&self, i: usize, c: Command, forwarded: bool) -> Reply {
-        if !self.is_local_shard(i) {
+        let retry = !forwarded && i > 0 && self.cfg.replication_factor > 0 && c.op.is_some();
+        let deadline = Instant::now() + FORWARD_TIMEOUT;
+        loop {
+            let local = self.is_local_shard(i);
+            let hint = self.leaders[i].load(Ordering::Relaxed);
+            if local && (!retry || hint == self.cfg.id) {
+                break;
+            }
             if forwarded {
                 return Err(unavailable());
             }
             let mut voters = self.shard_voters(i);
-            let hint = self.leaders[i].load(Ordering::Relaxed);
+            // Until removal commits, the previous voter may still be leader.
+            if hint != 0 && !voters.contains(&hint) {
+                voters.push(hint)
+            }
+            if c.placement.is_some() {
+                for peer in &self.memberships.read().unwrap()[0].members {
+                    if !voters.contains(&peer.id) {
+                        voters.push(peer.id)
+                    }
+                }
+            }
             voters.sort_by_key(|&id| id != hint);
             for target in voters.into_iter().filter(|&id| id != self.cfg.id) {
                 match self.try_remote(target, 1, i, c.encode_to_vec()).await? {
                     Err((14, _)) => continue,
                     Ok(data) => {
-                        self.leaders[i].store(target, Ordering::Relaxed);
+                        if !local {
+                            self.leaders[i].store(target, Ordering::Relaxed);
+                        }
                         return Ok(data);
                     }
                     Err(err) => return Err(err),
                 }
             }
-            return Err(unavailable());
+            if !retry || Instant::now() >= deadline {
+                return Err(unavailable());
+            }
+            sleep(Duration::from_millis(20)).await;
         }
         self.ensure_hot_for_command(i, &c).await?;
         if c.is_read() {
@@ -1355,7 +1423,10 @@ impl Engine {
             ..Default::default()
         };
         if serializable && self.is_local_shard(i) {
-            return self.hot_read(i, &c).await?.read(&c);
+            let state = self.hot_read(i, &c).await?;
+            if self.is_local_shard(i) && self.memberships.read().unwrap()[i].contains(self.cfg.id) {
+                return state.read(&c);
+            }
         }
         for id in leases {
             if self.locate(id) == Some(i) {
@@ -1558,7 +1629,7 @@ async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -
         }
         if kind == 0 {
             let m = Message::decode(data.as_slice())?;
-            if m.to == e.cfg.id && m.from == peer && e.is_local_shard(i) {
+            if m.to == e.cfg.id && m.from == peer {
                 e.send(i, Input::Raft(Box::new(m)))
             }
             continue;
@@ -1606,6 +1677,60 @@ fn quorum_time(ack: &HashMap<u64, Instant>, voters: usize) -> Option<Instant> {
 }
 
 impl Group {
+    fn new(
+        cfg: &Config,
+        i: usize,
+        store: MemStorage,
+        state: Arc<RwLock<Shard>>,
+        membership: Membership,
+        seq: u64,
+        recovered: bool,
+    ) -> Self {
+        store.wl().set_conf_state(raft::eraftpb::ConfState {
+            voters: membership.members.iter().map(|p| p.id).collect(),
+            ..Default::default()
+        });
+        let applied = store.first_index().unwrap() - 1;
+        let preferred = cfg.peers.keys().nth(i % cfg.peers.len()) == Some(&cfg.id);
+        let config = raft::Config {
+            id: cfg.id,
+            min_election_tick: if preferred { 20 } else { 30 },
+            max_election_tick: if preferred { 26 } else { 40 },
+            applied,
+            check_quorum: true,
+            pre_vote: true,
+            election_tick: ELECTION_TICKS,
+            heartbeat_tick: 2,
+            max_size_per_msg: 4 << 20,
+            ..Default::default()
+        };
+        let node = RawNode::new(
+            &config,
+            store,
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        )
+        .unwrap();
+        Self {
+            persisting: VecDeque::new(),
+            deferred: None,
+            startup_quiet_until: (!cfg.join && recovered)
+                .then(|| Instant::now() + TICK * ELECTION_TICKS as u32),
+            id: i as u32,
+            node,
+            state,
+            seq,
+            applied,
+            last_snap: applied,
+            pending: HashMap::new(),
+            reads: vec![],
+            ack: HashMap::new(),
+            snapshotting: None,
+            cached: None,
+            term: 0,
+            membership,
+        }
+    }
+
     fn update_leader(&self, e: &Engine) {
         let leader = self.node.raft.leader_id;
         let shard = self.id as usize;
@@ -1628,7 +1753,12 @@ impl Group {
         e.refresh_peers();
     }
 
-    fn propose_change(&mut self, key: Vec<u8>, cc: &ConfChange) -> Result<bool, Error> {
+    fn propose_change(
+        &mut self,
+        key: Vec<u8>,
+        cc: &ConfChange,
+        placement: bool,
+    ) -> Result<bool, Error> {
         if self.node.raft.has_pending_conf() {
             return Err(unavailable());
         }
@@ -1640,7 +1770,8 @@ impl Group {
                 return Ok(false);
             }
             if p.id != cc.node_id
-                || p.id <= self.membership.max_id
+                || (!placement && p.id <= self.membership.max_id)
+                || self.membership.contains(p.id)
                 || self.membership.members.iter().any(|m| m.peer == p.peer)
             {
                 return Err((6, "member already exists".into()));
@@ -1784,15 +1915,87 @@ impl Group {
         self.node.raft.state == StateRole::Leader
     }
 
-    fn request(&mut self, e: &Engine, c: Command, tx: Response) {
+    fn placement_change(
+        &self,
+        e: &Engine,
+        target: &ShardPlacement,
+    ) -> Result<Option<ConfChange>, Error> {
+        let i = self.id as usize;
+        if target.shard as usize != i
+            || i == 0
+            || e.cfg.replication_factor == 0
+            || e.shard_voters(i) != target.voters
+            || !self.state.read().unwrap().has_valid_lease()
+        {
+            return Err(unavailable());
+        }
+        if self.membership.members.len() == target.voters.len()
+            && target.voters.iter().all(|&id| self.membership.contains(id))
+        {
+            return Ok(None);
+        }
+        let cluster = e.memberships.read().unwrap();
+        let members = target
+            .voters
+            .iter()
+            .map(|id| {
+                cluster[0]
+                    .members
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .cloned()
+                    .ok_or_else(unavailable)
+            })
+            .collect::<Result<_, _>>()?;
+        let intent = ReconfigIntent {
+            members,
+            ..Default::default()
+        };
+        let change = intent.pending_change(&self.membership);
+        // Check progress in the same worker turn as the removal proposal.
+        if change
+            .as_ref()
+            .is_some_and(|cc| cc.get_change_type() == ConfChangeType::RemoveNode)
+        {
+            let raft = &self.node.raft;
+            for &id in &target.voters {
+                let pr = raft.prs().get(id).ok_or_else(unavailable)?;
+                if pr.matched == 0
+                    || pr.state == raft::ProgressState::Snapshot
+                    || raft.raft_log.committed.saturating_sub(pr.matched) > 64
+                {
+                    return Err(unavailable());
+                }
+            }
+        }
+        Ok(change)
+    }
+
+    fn request(&mut self, e: &Engine, mut c: Command, tx: Response) {
         if !self.leader() {
             let _ = tx.send(Err(unavailable()));
             return;
         }
+        if let Some(target) = &c.placement {
+            match self.placement_change(e, target) {
+                Ok(Some(cc)) => c.change = Some(cc),
+                Ok(None) => {
+                    let _ = tx.send(Ok(self
+                        .membership
+                        .placement(self.id as usize)
+                        .encode_to_vec()));
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            }
+        }
         let read = c.is_read();
         let key = e.request_key();
         if let Some(cc) = &c.change {
-            match self.propose_change(key.clone(), cc) {
+            match self.propose_change(key.clone(), cc, c.placement.is_some()) {
                 Ok(true) => {}
                 result => {
                     let _ = tx.send(result.map(|_| vec![]));
@@ -2092,25 +2295,31 @@ impl Group {
         let mut image = Image::decode(s.data.as_slice()).unwrap();
         self.membership = image.membership.take().unwrap();
         self.membership.validate(&s);
+        {
+            let mut state = self.state.write().unwrap();
+            let mut grants = e.grants.lock().unwrap();
+            let mut bound = e.bound.write().unwrap();
+            for id in state.leases.keys() {
+                bound.remove(id);
+            }
+            state.restore(image);
+            for id in state.leases.keys() {
+                grants.remove(id);
+            }
+            bound.extend(state.leases.keys().map(|&id| (id, self.id as usize)));
+            self.node.store().wl().apply_snapshot(s).unwrap();
+        }
         self.update_membership(e);
-        let mut state = self.state.write().unwrap();
-        let mut grants = e.grants.lock().unwrap();
-        let mut bound = e.bound.write().unwrap();
-        for id in state.leases.keys() {
-            bound.remove(id);
-        }
-        state.restore(image);
-        for id in state.leases.keys() {
-            grants.remove(id);
-        }
-        bound.extend(state.leases.keys().map(|&id| (id, self.id as usize)));
-        self.node.store().wl().apply_snapshot(s).unwrap();
     }
 
     async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Option<Record> {
         let number = rd.number();
         let persisted = rd.take_persisted_messages();
-        let record = if !rd.entries().is_empty() || rd.hs().is_some() {
+        // An empty sparse joiner cannot vote. Its first durable record must
+        // be the snapshot that supersedes any retired log on disk.
+        let joining =
+            self.id != 0 && e.cfg.replication_factor > 0 && self.membership.members.is_empty();
+        let record = if !joining && (!rd.entries().is_empty() || rd.hs().is_some()) {
             let mut w = self.node.store().wl();
             w.append(rd.entries()).unwrap();
             if let Some(h) = rd.hs() {
@@ -2236,6 +2445,12 @@ async fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
 }
 
 async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input)>) {
+    let mut slots: HashMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .map(|(slot, g)| (g.id as usize, slot))
+        .collect();
+    let mut retired = HashMap::new();
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -2256,7 +2471,36 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
         }
         let mut revokes: HashMap<usize, (Vec<i64>, Vec<Response>)> = HashMap::new();
         for (i, msg) in batch {
-            let slot = e.slots[i].unwrap();
+            let slot = if let Some(&slot) = slots.get(&i) {
+                slot
+            } else {
+                let Input::Raft(m) = &msg else { continue };
+                if i == 0
+                    || !matches!(
+                        m.get_msg_type(),
+                        MessageType::MsgAppend
+                            | MessageType::MsgSnapshot
+                            | MessageType::MsgHeartbeat
+                    )
+                    || !e.shard_voters(i).contains(&e.cfg.id)
+                {
+                    continue;
+                }
+                let slot = groups.len();
+                groups.push(Group::new(
+                    &e.cfg,
+                    i,
+                    MemStorage::new(),
+                    e.states[i].clone(),
+                    Membership::default(),
+                    retired.remove(&i).unwrap_or_default(),
+                    false,
+                ));
+                slots.insert(i, slot);
+                e.memberships.write().unwrap()[i] = Membership::default();
+                e.local[i].store(true, Ordering::Relaxed);
+                slot
+            };
             let g = &mut groups[slot];
             match msg {
                 Input::Persisted(number) => g.persisted(&e, number).await,
@@ -2296,6 +2540,32 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             });
         }
         flush(&e, &mut groups).await;
+        if e.cfg.replication_factor > 0 {
+            for slot in (0..groups.len()).rev() {
+                let g = &groups[slot];
+                if g.id == 0
+                    || g.membership.members.is_empty()
+                    || g.membership.contains(e.cfg.id)
+                    || !g.persisting.is_empty()
+                    || g.snapshotting.is_some()
+                {
+                    continue;
+                }
+                let i = g.id as usize;
+                e.local[i].store(false, Ordering::Relaxed);
+                e.leaders[i].store(0, Ordering::Relaxed);
+                let mut state = g.state.write().unwrap();
+                e.bound.write().unwrap().retain(|_, shard| *shard != i);
+                *state = state.replacement();
+                drop(state);
+                retired.insert(i, g.seq);
+                slots.remove(&i);
+                groups.swap_remove(slot);
+                if let Some(moved) = groups.get(slot) {
+                    slots.insert(moved.id as usize, slot);
+                }
+            }
+        }
     }
 }
 
@@ -3029,6 +3299,79 @@ mod tests {
             )
         }
         engines
+    }
+
+    #[tokio::test]
+    async fn sparse_rebalance_reconciles_interrupted_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = start_cluster(dir.path(), &mut Default::default(), 16, 6, 3).await;
+        timeout(Duration::from_secs(15), async {
+            while nodes.iter().any(|e| {
+                e.states[0].read().unwrap().topology.is_none()
+                    || (e.is_local_shard(1) && e.leaders[1].load(Ordering::Relaxed) == 0)
+            }) {
+                sleep(TICK).await;
+            }
+        })
+        .await
+        .unwrap();
+        let admin = &nodes[5];
+        let leader = nodes[0].leaders[1].load(Ordering::Relaxed);
+        let follower = leader % 3 + 1;
+        let key = b"/keyspaces/tidb/17/value".to_vec();
+        admin
+            .execute(RequestOp {
+                request_put: Some(PutRequest {
+                    key: key.clone(),
+                    value: vec![42],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut topology = admin.states[0].read().unwrap().topology.clone().unwrap();
+        topology.version += 1;
+        topology.shards[1].voters[follower as usize - 1] = 4;
+        admin
+            .call(
+                0,
+                Command {
+                    topology: Some(topology),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let source = &nodes[follower as usize - 1];
+        timeout(Duration::from_secs(12), async {
+            while source.is_local_shard(1) || !nodes[3].memberships.read().unwrap()[1].contains(4) {
+                sleep(TICK).await;
+            }
+        })
+        .await
+        .unwrap();
+        let get = RequestOp {
+            request_range: Some(RangeRequest {
+                key,
+                serializable: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for e in [source, &nodes[3]] {
+            let data = e.execute(get.clone()).await.unwrap();
+            assert_eq!(
+                RangeResponse::decode(data.as_slice()).unwrap().kvs[0].value,
+                [42]
+            );
+        }
+        admin.rebalance(1, leader, 5).await.unwrap();
+        assert!(!nodes[leader as usize - 1].is_local_shard(1));
+        assert!(nodes[4].is_local_shard(1));
+        admin.rebalance(1, 5, follower).await.unwrap();
+        assert!(source.is_local_shard(1));
     }
 
     #[tokio::test]

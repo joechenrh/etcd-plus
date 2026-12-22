@@ -161,6 +161,8 @@ pub struct Command {
     pub intent: Option<ReconfigIntent>,
     #[prost(message, optional, tag = "12")]
     pub topology: Option<Topology>,
+    #[prost(message, optional, tag = "13")]
+    pub placement: Option<ShardPlacement>,
 }
 
 impl RequestOp {
@@ -1277,7 +1279,7 @@ impl Shard {
         }
     }
 
-    pub fn restore(&mut self, img: Image) {
+    pub fn replacement(&self) -> Self {
         let mut s = Self::new(self.retain);
         // Invalidate uploads started before this snapshot replaced the shard.
         s.version_base = self
@@ -1294,6 +1296,11 @@ impl Shard {
                 .count() as u64,
             Ordering::Relaxed,
         );
+        s
+    }
+
+    pub fn restore(&mut self, img: Image) {
+        let mut s = self.replacement();
         s.topology = img
             .internal
             .get(TOPOLOGY_KEY)

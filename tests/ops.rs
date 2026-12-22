@@ -30,18 +30,21 @@ impl Drop for Node {
     }
 }
 struct Cluster {
-    nodes: [Option<Node>; 4],
+    nodes: Vec<Option<Node>>,
     dir: TempDir,
     addrs: Vec<String>,
     tls: bool,
 }
 impl Cluster {
     fn new(tls: bool) -> Self {
-        let ports: Vec<_> = (0..12)
+        Self::with_capacity(tls, 4)
+    }
+    fn with_capacity(tls: bool, size: usize) -> Self {
+        let ports: Vec<_> = (0..3 * size)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         Self {
-            nodes: Default::default(),
+            nodes: (0..size).map(|_| None).collect(),
             dir: tempfile::tempdir().unwrap(),
             addrs: ports
                 .iter()
@@ -51,7 +54,15 @@ impl Cluster {
         }
     }
     fn start(&mut self, id: usize, join: bool) {
-        let ids = if id == 4 { [1, 2, 4] } else { [1, 2, 3] };
+        let size = self.nodes.len();
+        let sparse = size == 6;
+        let ids: &[usize] = if sparse {
+            &[1, 2, 3, 4, 5, 6]
+        } else if id == 4 {
+            &[1, 2, 4]
+        } else {
+            &[1, 2, 3]
+        };
         let peers = |offset: usize| {
             ids.iter()
                 .map(|i| format!("{i}={}", self.addrs[offset + i - 1]))
@@ -61,7 +72,9 @@ impl Cluster {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_etcd-plus"));
         cmd.current_dir(self.dir.path()).args([
             "--shards",
-            "4",
+            if sparse { "16" } else { "4" },
+            "--replication-factor",
+            if sparse { "3" } else { "0" },
             "--id",
             &id.to_string(),
             "--data-dir",
@@ -69,11 +82,11 @@ impl Cluster {
             "--listen-client",
             &self.addrs[id - 1],
             "--listen-peer",
-            &self.addrs[id + 3],
+            &self.addrs[id + size - 1],
             "--stats-addr",
-            &self.addrs[id + 7],
+            &self.addrs[id + 2 * size - 1],
             "--peers",
-            &peers(4),
+            &peers(size),
             "--client-peers",
             &peers(0),
         ]);
@@ -202,6 +215,85 @@ async fn get(mut s: impl AsyncRead + AsyncWrite + Unpin, path: &str) -> String {
     s.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 200"));
     out
+}
+
+#[tokio::test]
+async fn online_shard_rebalance() {
+    let mut c = Cluster::with_capacity(false, 6);
+    for id in 1..=6 {
+        c.start(id, false)
+    }
+    // One FNV keyspace per shard, in shard order.
+    let keys = [5, 17, 3, 4, 9, 2, 7, 8, 14, 6, 12, 15, 1, 13, 16, 0];
+    for i in keys {
+        let _: PutResponse = call(
+            &c.addrs[0],
+            "KV/Put",
+            PutRequest {
+                key: key(i),
+                value: vec![i as u8],
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let stream = TcpStream::connect(&c.addrs[17]).await.unwrap();
+            if get(stream, "/admin/topology")
+                .await
+                .contains(r#""version":1,"#)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let addr = &c.addrs[0];
+    let post = async |args: &str| {
+        let mut s = TcpStream::connect(&c.addrs[17]).await.unwrap();
+        s.write_all(format!("POST /admin/rebalance?{args} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    };
+    assert!(post("shard=0&from=1&to=4")
+        .await
+        .starts_with("HTTP/1.1 400"));
+    let (stop, mut done) = tokio::sync::oneshot::channel();
+    let traffic = async {
+        let mut writes = 0;
+        loop {
+            cas(addr, 17).await;
+            writes += 1;
+            if done.try_recv().is_ok() {
+                break writes;
+            }
+        }
+    };
+    let migrate = async {
+        let response = post("shard=1&from=1&to=4").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with(r#"{"shard":1,"voters":[4, 2, 3],"version":2}"#));
+        stop.send(()).unwrap();
+    };
+    let (writes, ()) = tokio::join!(traffic, migrate);
+    assert_eq!(read(addr, 17).await.version, 1 + writes);
+    cas(addr, 17).await;
+    c.stop(1);
+    for i in keys {
+        let kv = read(&c.addrs[3], i).await;
+        if i == 17 {
+            assert_eq!(kv.version, 2 + writes)
+        } else {
+            assert_eq!(kv.value, [i as u8])
+        }
+    }
+    for addr in &c.addrs[1..4] {
+        cas(addr, 17).await;
+    }
 }
 
 #[tokio::test]
