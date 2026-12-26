@@ -434,9 +434,7 @@ impl Engine {
         req: WatchCreateRequest,
         tx: Sink,
     ) -> Result<Vec<usize>, Error> {
-        let cross = req.key.starts_with(ROOT)
-            && spans_multiple_shards(&req.key, &req.range_end)
-            && self.shard_count() > 1;
+        let cross = spans_multiple_shards(&req.key, &req.range_end) && self.shard_count() > 1;
         if cross {
             let mut states: Vec<_> = self.states.iter().map(|s| s.write().unwrap()).collect();
             if self.cfg.replication_factor > 0 && (0..states.len()).any(|i| !self.is_local_shard(i))
@@ -483,11 +481,11 @@ impl Engine {
     }
 
     pub fn watch_progress(&self, shards: &[usize]) -> i64 {
-        shards
-            .iter()
-            .map(|&i| self.states[i].read().unwrap().rev)
-            .min()
-            .unwrap_or_else(|| self.states[0].read().unwrap().rev)
+        let shard = match shards {
+            &[i] => i,
+            _ => 0,
+        };
+        self.states[shard].read().unwrap().rev
     }
 
     pub fn leader_count(&self) -> usize {
@@ -1003,7 +1001,7 @@ impl Engine {
             }
             let node = LeaseDirectory::creator(id, self.cfg.id);
             let result = if node == self.cfg.id {
-                self.claim(id, i)
+                self.claim(id, i).await
             } else {
                 self.remote(node, PacketKind::Claim, i, id.to_be_bytes().to_vec())
                     .await
@@ -2020,6 +2018,17 @@ pub(crate) mod tests {
         let mut cfg = node_config(dir, "127.0.0.1:1".into());
         cfg.shards = 2;
         Engine::recover(Arc::new(cfg), 1).await.0
+    }
+
+    #[tokio::test]
+    async fn watch_progress_uses_single_shard_or_shard_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = watch_engine(dir.path()).await;
+        e.states[0].write().unwrap().rev = 9;
+        e.states[1].write().unwrap().rev = 4;
+        assert_eq!(e.watch_progress(&[1]), 4);
+        assert_eq!(e.watch_progress(&[0, 1]), 9);
+        assert_eq!(e.watch_progress(&[]), 9);
     }
 
     #[tokio::test]

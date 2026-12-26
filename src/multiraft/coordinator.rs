@@ -732,7 +732,13 @@ mod tests {
                 );
             }
             if i == 2 {
+                let unbound = first
+                    .grant(LeaseGrantRequest { id: 0, ttl: 60 })
+                    .unwrap()
+                    .id;
+                first.claim(unbound, i).await.unwrap();
                 sleep(FORWARD_TIMEOUT + TICK * 2).await;
+                first.claim(unbound, 0).await.unwrap();
                 let mut lookup = keep_alive(id);
                 lookup.lookup.as_mut().unwrap().keys = true;
                 let data = first.lease(lookup, false).await.unwrap();

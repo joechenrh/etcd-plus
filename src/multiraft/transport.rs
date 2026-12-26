@@ -286,7 +286,7 @@ async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io
             } else if kind == Ok(PacketKind::ListLeases) {
                 Ok(e.leases.local_leases().encode_to_vec())
             } else if kind == Ok(PacketKind::Claim) && b.len() == 8 {
-                e.claim(i64::from_be_bytes(b.try_into().unwrap()), i)
+                e.claim(i64::from_be_bytes(b.try_into().unwrap()), i).await
             } else if let Ok(c) = Command::decode(b) {
                 match kind {
                     Ok(PacketKind::Forward) => e.call(i, c, true).await,

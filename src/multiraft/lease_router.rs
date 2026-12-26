@@ -3,6 +3,7 @@ use super::*;
 struct Reservation {
     lease: Lease,
     claim: Option<Claim>,
+    unverified_shard: Option<usize>,
 }
 
 struct Claim {
@@ -31,6 +32,9 @@ impl LeaseDirectory {
     }
 
     fn grant(&self, id: i64, q: LeaseGrantRequest) -> Result<LeaseGrantResponse, Error> {
+        if q.id < 0 {
+            return Err(invalid("invalid lease id"));
+        }
         if q.ttl > 9_000_000_000 {
             return Err(invalid("too large lease TTL"));
         }
@@ -47,6 +51,7 @@ impl LeaseDirectory {
             Reservation {
                 lease: Lease::new(ttl),
                 claim: None,
+                unverified_shard: None,
             },
         );
         Ok(LeaseGrantResponse {
@@ -73,14 +78,24 @@ impl LeaseDirectory {
     fn claim(&self, id: i64, i: usize) -> Reply {
         let mut g = self.grants.lock().unwrap();
         let grant = g.get_mut(&id).ok_or_else(missing)?;
-        let l = &grant.lease;
-        if grant.claim.is_some() || l.remaining() == 0 {
-            return Err(missing());
+        if grant.unverified_shard.is_some() {
+            return Err(unavailable());
         }
-        grant.claim = Some(Claim {
-            shard: i,
-            claimed_at: Instant::now(),
-        });
+        let l = &grant.lease;
+        if let Some(existing) = &mut grant.claim {
+            if existing.shard != i {
+                return Err(missing());
+            }
+            existing.claimed_at = Instant::now();
+        } else {
+            if l.remaining() == 0 {
+                return Err(missing());
+            }
+            grant.claim = Some(Claim {
+                shard: i,
+                claimed_at: Instant::now(),
+            });
+        }
         Ok(LeaseGrantRequest { id, ttl: l.ttl }.encode_to_vec())
     }
 
@@ -102,6 +117,9 @@ impl LeaseDirectory {
                 Ok(LeaseRoute::Remote)
             };
         };
+        if grant.unverified_shard.is_some() {
+            return Err(unavailable());
+        }
         if let Some(claim) = grant
             .claim
             .as_ref()
@@ -167,11 +185,13 @@ impl LeaseDirectory {
 
     pub(super) fn expire_claims(&self, is_local: impl Fn(usize) -> bool) {
         self.grants.lock().unwrap().retain(|_, grant| {
-            if grant
+            if let Some(c) = grant
                 .claim
                 .as_ref()
-                .is_some_and(|c| is_local(c.shard) && c.claimed_at.elapsed() >= FORWARD_TIMEOUT)
+                .filter(|c| c.claimed_at.elapsed() >= FORWARD_TIMEOUT)
             {
+                // A sparse creator never applies a remote shard's successful binding.
+                grant.unverified_shard = (!is_local(c.shard)).then_some(c.shard);
                 grant.claim = None;
             }
             grant.lease.remaining() > 0
@@ -232,7 +252,43 @@ impl Engine {
         self.leases.grant(id, q)
     }
 
-    pub(super) fn claim(&self, id: i64, i: usize) -> Reply {
+    async fn verify_binding(&self, id: i64) -> Result<(), Error> {
+        if self.cfg.replication_factor == 0 {
+            return Ok(());
+        }
+        let shard = self
+            .leases
+            .grants
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|g| g.unverified_shard);
+        let Some(shard) = shard else { return Ok(()) };
+        let lookup = Command {
+            lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
+            ..Default::default()
+        };
+        let bound = match self.call(shard, lookup, false).await {
+            Ok(_) => true,
+            Err((status::NOT_FOUND, _)) => false,
+            Err(err) => return Err(err),
+        };
+        let mut grants = self.leases.grants.lock().unwrap();
+        if let Some(g) = grants
+            .get_mut(&id)
+            .filter(|g| g.unverified_shard == Some(shard))
+        {
+            if bound {
+                grants.remove(&id);
+            } else {
+                g.unverified_shard = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn claim(&self, id: i64, i: usize) -> Reply {
+        self.verify_binding(id).await?;
         self.leases.claim(id, i)
     }
 
@@ -254,6 +310,7 @@ impl Engine {
 
     pub async fn lease(&self, c: Command, local: bool) -> Reply {
         let id = c.lookup.as_ref().map_or_else(|| c.revoke[0], |q| q.id);
+        self.verify_binding(id).await?;
         let shard = match self
             .leases
             .route(id, &c, local, |i| self.is_local_shard(i))?
@@ -302,6 +359,38 @@ impl Engine {
 mod tests {
     use super::super::tests::{keep_alive, node_config, single_node};
     use super::*;
+
+    #[test]
+    fn claim_retries_refresh_only_the_same_shard() {
+        let leases = LeaseDirectory::new(HashMap::new());
+        let invalid_id = LeaseGrantRequest { id: -1, ttl: 60 };
+        assert_eq!(
+            leases.grant(-1, invalid_id).unwrap_err().0,
+            status::INVALID_ARGUMENT
+        );
+        let grant = LeaseGrantRequest { id: 7, ttl: 60 };
+        leases.grant(7, grant.clone()).unwrap();
+        let age_claim = || {
+            let mut grants = leases.grants.lock().unwrap();
+            let claim = grants.get_mut(&7).unwrap().claim.as_mut().unwrap();
+            claim.claimed_at -= FORWARD_TIMEOUT;
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| leases.claim(7, 3));
+            assert_eq!(leases.claim(7, 3).unwrap(), grant.encode_to_vec());
+            assert_eq!(other.join().unwrap().unwrap(), grant.encode_to_vec());
+        });
+        age_claim();
+        assert_eq!(leases.claim(7, 3).unwrap(), grant.encode_to_vec());
+        leases.expire_claims(|_| false);
+        assert_eq!(leases.claim(7, 0), Err(missing()));
+        age_claim();
+        leases.expire_claims(|_| false);
+        let grants = leases.grants.lock().unwrap();
+        assert!(grants[&7].claim.is_none());
+        assert_eq!(grants[&7].unverified_shard, Some(3));
+    }
+
     #[tokio::test]
     async fn unavailable_lease_creator_stops_before_proposal() {
         let dir = tempfile::tempdir().unwrap();
@@ -385,8 +474,8 @@ mod tests {
         let key = b"/keyspaces/tidb/1/test".to_vec();
         if !restart {
             let id = e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap().id;
-            e.claim(id, 0).unwrap();
-            assert_eq!(e.claim(id, 0), Err(missing()));
+            e.claim(id, 0).await.unwrap();
+            assert_eq!(e.claim(id, 1).await, Err(missing()));
             e.leases
                 .grants
                 .lock()

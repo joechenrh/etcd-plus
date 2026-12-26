@@ -31,7 +31,7 @@ pub fn shard_for_key(k: &[u8], n: usize) -> usize {
 }
 
 pub fn spans_multiple_shards(k: &[u8], end: &[u8]) -> bool {
-    if end.is_empty() {
+    if end.is_empty() || (end != [0] && end <= ROOT) || k >= b"/keyspaces/tidb0".as_slice() {
         return false;
     }
     let Some((ks, _)) = split(k) else { return true };
@@ -296,6 +296,12 @@ impl History {
             .as_ref()
     }
 
+    fn is_reclaimable_tombstone(&self, floor: i64) -> bool {
+        self.versions.len() == 1
+            && self.versions[0].kind == 1
+            && self.versions[0].kv.as_ref().unwrap().mod_revision < floor
+    }
+
     fn prune(&mut self, r: i64) {
         // Keep one predecessor for reads and watch replay at the boundary.
         while self
@@ -411,6 +417,13 @@ impl KsBucket {
             unreachable!("cold mutation")
         };
         keys
+    }
+
+    fn prune(&mut self, floor: i64) {
+        self.mutate().retain_mut(|h| {
+            h.prune(floor);
+            !h.is_reclaimable_tombstone(floor)
+        });
     }
 
     fn idle(&self, time: i64, idle_ms: i64) -> bool {
@@ -1192,12 +1205,12 @@ impl Shard {
                 return Err(future());
             }
             self.floor = c.compact;
-            for h in Arc::make_mut(&mut self.other).values_mut().chain(
-                Arc::make_mut(&mut self.buckets)
-                    .values_mut()
-                    .flat_map(|b| Arc::make_mut(b).mutate()),
-            ) {
-                h.prune(self.floor)
+            Arc::make_mut(&mut self.other).retain(|_, h| {
+                h.prune(self.floor);
+                !h.is_reclaimable_tombstone(self.floor)
+            });
+            for b in Arc::make_mut(&mut self.buckets).values_mut() {
+                Arc::make_mut(b).prune(self.floor);
             }
             if !need_reply {
                 return Ok(vec![]);
@@ -1306,10 +1319,7 @@ impl Shard {
                             b.revisions.push_back(self.rev);
                             if b.revisions.len() > self.retain {
                                 b.floor = b.revisions.pop_front().unwrap();
-                                let floor = b.floor;
-                                for h in b.mutate() {
-                                    h.prune(floor)
-                                }
+                                b.prune(b.floor);
                             }
                         }
                     }
@@ -1392,7 +1402,7 @@ impl Shard {
             tx.send(res.clone());
         }
         let floor = self.range_floor(&req.key, &req.range_end);
-        if req.start_revision != 0 && (cross || req.start_revision <= floor) {
+        if req.start_revision != 0 && (cross || req.start_revision < floor) {
             res.created = false;
             res.canceled = true;
             res.compact_revision = floor.max(1);
@@ -1803,35 +1813,138 @@ mod tests {
         assert!(live.is_empty() && replay.is_empty());
     }
 
+    fn delete(key: &[u8]) -> Command {
+        Command {
+            op: Some(RequestOp {
+                request_delete_range: Some(DeleteRangeRequest {
+                    key: key.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_reclaims_only_tombstones_below_floor() {
+        for key in [b"/keyspaces/tidb/1/x".as_slice(), b"other"] {
+            let mut s = Shard::new(0);
+            s.apply(&put(key, 0), false, &mut vec![]).unwrap();
+            s.apply(&delete(key), false, &mut vec![]).unwrap();
+            let deleted = s.rev;
+            let live = b"/keyspaces/tidb/2/live";
+            s.apply(&put(live, 0), false, &mut vec![]).unwrap();
+            for compact in [deleted, deleted + 1] {
+                let cmd = Command {
+                    compact,
+                    ..Default::default()
+                };
+                s.apply(&cmd, false, &mut vec![]).unwrap();
+                assert_eq!(s.select(live, &[], s.rev).len(), 1);
+                assert!(s.select(key, &[], compact).is_empty());
+                if compact == deleted {
+                    let events = s.events(compact, key, &[], true);
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].kind, 1);
+                    assert!(events[0].prev_kv.is_some());
+                }
+            }
+            assert!(s.other.is_empty());
+            assert!(s.buckets.get("1").is_none_or(|b| b.hot().is_empty()));
+        }
+    }
+
+    #[test]
+    fn retention_reclaims_deleted_keys_after_floor_passes_delete() {
+        let mut s = Shard::new(1);
+        let key = b"/keyspaces/tidb/1/x";
+        let live = put(b"/keyspaces/tidb/1/y", 0);
+        for cmd in [put(key, 0), delete(key), live.clone()] {
+            s.apply(&cmd, false, &mut vec![]).unwrap();
+        }
+        assert_eq!(s.buckets["1"].hot().len(), 2);
+        s.apply(&live, false, &mut vec![]).unwrap();
+        let keys = s.buckets["1"].hot();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].suffix, b"y");
+    }
+
+    #[test]
+    fn shard_range_boundaries() {
+        assert!(!spans_multiple_shards(b"/pd/a", b"/pd/z"));
+        assert!(!spans_multiple_shards(b"foo", b"fop"));
+        assert!(!spans_multiple_shards(b"a", b"\x00"));
+        assert!(!spans_multiple_shards(b"/a", ROOT));
+        assert!(!spans_multiple_shards(b"/keyspaces/tidb0", b"\x00"));
+        assert!(!spans_multiple_shards(
+            b"/keyspaces/tidb/1/a",
+            b"/keyspaces/tidb/10"
+        ));
+        assert!(spans_multiple_shards(
+            b"/keyspaces/tidb/1/a",
+            b"/keyspaces/tidb/2/a"
+        ));
+        assert!(spans_multiple_shards(b"\x00", b"\x00"));
+    }
+
     #[test]
     fn historical_range_watch_respects_bucket_compaction() {
         let mut s = Shard::new(1);
-        for _ in 0..3 {
-            s.apply(&put(b"/keyspaces/tidb/1/x", 0), false, &mut vec![])
-                .unwrap();
+        let key = b"/keyspaces/tidb/1/x";
+        let mut first = put(key, 0);
+        first
+            .op
+            .as_mut()
+            .unwrap()
+            .request_put
+            .as_mut()
+            .unwrap()
+            .value = b"original".into();
+        s.apply(&first, false, &mut vec![]).unwrap();
+        let previous = s.select(key, &[], s.rev).pop().unwrap();
+        for _ in 0..2 {
+            s.apply(&put(key, 0), false, &mut vec![]).unwrap();
         }
         let floor = s.buckets["1"].floor;
-        assert!(floor > 0);
+        assert_eq!(floor, previous.mod_revision + 1);
         assert_eq!(s.floor, 0);
-        let (tx, mut rx) = Sink::channel();
-        s.watch(
-            WatchCreateRequest {
-                key: b"\x00".into(),
-                range_end: b"\x00".into(),
-                start_revision: floor,
-                prev_kv: true,
+        let range = s
+            .range(&RangeRequest {
+                key: key.into(),
+                revision: floor,
                 ..Default::default()
-            },
-            tx,
-            false,
-            false,
-        );
-        let mut buf = BytesMut::new();
-        rx.try_recv().unwrap().encode_into(&mut buf);
-        let res = WatchResponse::decode(decode_frame(&mut buf, 8 << 20).unwrap().unwrap()).unwrap();
-        assert!(res.canceled);
-        assert_eq!(res.compact_revision, floor);
-        assert!(res.events.is_empty());
+            })
+            .unwrap();
+        assert_eq!(range.kvs[0].mod_revision, floor);
+        for start_revision in [floor - 1, floor] {
+            let (tx, mut rx) = Sink::channel();
+            let active = s.watch(
+                WatchCreateRequest {
+                    key: b"/keyspaces/tidb/1/".into(),
+                    range_end: b"/keyspaces/tidb/10".into(),
+                    start_revision,
+                    prev_kv: true,
+                    ..Default::default()
+                },
+                tx,
+                false,
+                false,
+            );
+            let mut buf = BytesMut::new();
+            rx.try_recv().unwrap().encode_into(&mut buf);
+            let res =
+                WatchResponse::decode(decode_frame(&mut buf, 8 << 20).unwrap().unwrap()).unwrap();
+            if start_revision < floor {
+                assert!(!active && res.canceled);
+                assert_eq!(res.compact_revision, floor);
+                assert!(res.events.is_empty());
+            } else {
+                assert!(active && !res.canceled);
+                assert_eq!(res.events[0].kv.as_ref(), range.kvs.first());
+                assert_eq!(res.events[0].prev_kv.as_ref(), Some(&previous));
+            }
+        }
     }
 
     #[test]
