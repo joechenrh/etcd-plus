@@ -221,7 +221,7 @@ pub struct Image {
 #[derive(Default, Clone)]
 struct History {
     suffix: Vec<u8>,
-    versions: Vec<Version>,
+    versions: VecDeque<Version>,
 }
 
 #[derive(Clone)]
@@ -242,18 +242,22 @@ impl History {
         let n = self
             .versions
             .partition_point(|e| e.kv.as_ref().unwrap().mod_revision <= r);
-        self.versions[..n]
-            .last()
+        self.versions
+            .get(n.checked_sub(1)?)
             .filter(|e| e.kind == 0)?
             .kv
             .as_ref()
     }
 
     fn prune(&mut self, r: i64) {
-        let n = self
+        // Keep one predecessor for reads and watch replay at the boundary.
+        while self
             .versions
-            .partition_point(|e| e.kv.as_ref().unwrap().mod_revision < r);
-        self.versions.drain(..n.saturating_sub(1));
+            .get(1)
+            .is_some_and(|v| v.kv.as_ref().unwrap().mod_revision < r)
+        {
+            self.versions.pop_front();
+        }
     }
 }
 
@@ -743,15 +747,16 @@ impl Shard {
         }
         let data = ColdBucket::decode_for(ks, bytes)?;
         let mut keys = Vec::<History>::new();
-        for (event, order) in data.events.into_iter().zip(data.orders) {
+        for (mut event, order) in data.events.into_iter().zip(data.orders) {
+            event.prev_kv = None;
             let suffix = split(&event.kv.as_ref().unwrap().key).unwrap().1;
             if keys.last().is_none_or(|h| h.suffix != suffix) {
                 keys.push(History {
                     suffix: suffix.into(),
-                    versions: vec![],
+                    versions: VecDeque::new(),
                 })
             }
-            keys.last_mut().unwrap().versions.push(Version {
+            keys.last_mut().unwrap().versions.push_back(Version {
                 order: order as usize,
                 event: Arc::new(event),
             });
@@ -816,7 +821,7 @@ impl Shard {
                 h.suffix == suffix
             } else {
                 h.versions
-                    .first()
+                    .front()
                     .is_none_or(|e| matches(&e.kv.as_ref().unwrap().key, key, end))
             }
         }))
@@ -934,14 +939,20 @@ impl Shard {
         let e = Arc::new(Event {
             kind,
             kv: Some(kv),
-            prev_kv,
+            prev_kv: None,
         });
+        let live = match prev_kv {
+            Some(prev) => Arc::new(Event {
+                prev_kv: Some(prev),
+                ..(*e).clone()
+            }),
+            None => e.clone(),
+        };
         let order = self.changes.len();
-        self.history(&key).versions.push(Version {
-            order,
-            event: e.clone(),
-        });
-        self.changes.push(e)
+        self.history(&key)
+            .versions
+            .push_back(Version { order, event: e });
+        self.changes.push(live)
     }
 
     fn delete(&mut self, x: KeyValue) {
@@ -1159,7 +1170,9 @@ impl Shard {
                 }
                 Err(e) => {
                     while let Some(x) = self.changes.pop() {
-                        self.history(&x.kv.as_ref().unwrap().key).versions.pop();
+                        self.history(&x.kv.as_ref().unwrap().key)
+                            .versions
+                            .pop_back();
                     }
                     for id in added {
                         Arc::make_mut(&mut self.leases).remove(&id);
@@ -1262,21 +1275,41 @@ impl Shard {
         Ok(result)
     }
 
-    fn events(&self, start: i64, key: &[u8], end: &[u8]) -> Vec<Arc<Event>> {
-        let since = |h: &History| {
-            h.versions
-                .partition_point(|e| e.kv.as_ref().unwrap().mod_revision < start)
+    fn events(&self, start: i64, key: &[u8], end: &[u8], need_prev_kv: bool) -> Vec<Arc<Event>> {
+        let mut events = Vec::new();
+        let mut append = |h: &History| {
+            let since = h
+                .versions
+                .partition_point(|e| e.kv.as_ref().unwrap().mod_revision < start);
+            for idx in since..h.versions.len() {
+                let v = &h.versions[idx];
+                let mut event = v.event.clone();
+                if need_prev_kv {
+                    if let Some(prev) = idx
+                        .checked_sub(1)
+                        .and_then(|p| h.versions.get(p))
+                        .filter(|p| p.kind == 0)
+                    {
+                        Arc::make_mut(&mut event).prev_kv = prev.kv.clone();
+                    }
+                }
+                events.push((v.order, event));
+            }
         };
-        let mut v: Vec<_> = if let Some(histories) = self.scoped_histories(key, end) {
-            histories.flat_map(|h| &h.versions[since(h)..]).collect()
+        if let Some(histories) = self.scoped_histories(key, end) {
+            histories.for_each(append);
         } else {
-            self.all()
-                .flat_map(|h| &h.versions[since(h)..])
-                .filter(|e| matches(&e.kv.as_ref().unwrap().key, key, end))
-                .collect()
-        };
-        v.sort_by_key(|e| (e.kv.as_ref().unwrap().mod_revision, e.order));
-        v.into_iter().map(|v| v.event.clone()).collect()
+            for h in self.all() {
+                if h.versions
+                    .front()
+                    .is_some_and(|v| matches(&v.kv.as_ref().unwrap().key, key, end))
+                {
+                    append(h);
+                }
+            }
+        }
+        events.sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
+        events.into_iter().map(|(_, e)| e).collect()
     }
 
     pub fn watch(&mut self, req: WatchCreateRequest, tx: Sink, first: bool, cross: bool) {
@@ -1300,7 +1333,12 @@ impl Shard {
         let p = index(&req);
         let w = Watch { req, tx };
         if w.req.start_revision > 0 {
-            let events = self.events(w.req.start_revision, &w.req.key, &w.req.range_end);
+            let events = self.events(
+                w.req.start_revision,
+                &w.req.key,
+                &w.req.range_end,
+                w.req.prev_kv,
+            );
             for batch in events.chunk_by(|a, b| {
                 a.kv.as_ref().unwrap().mod_revision == b.kv.as_ref().unwrap().mod_revision
             }) {
@@ -1378,7 +1416,8 @@ impl Shard {
         for (k, r) in img.floors {
             s.bucket_mut(&k).floor = r
         }
-        for (order, e) in img.events.into_iter().enumerate() {
+        for (order, mut e) in img.events.into_iter().enumerate() {
+            e.prev_kv = None;
             let x = e.kv.as_ref().unwrap();
             let k = &x.key;
             if let Some((ks, _)) = split(k) {
@@ -1387,7 +1426,7 @@ impl Shard {
                     b.revisions.push_back(x.mod_revision)
                 }
             }
-            s.history(k).versions.push(Version {
+            s.history(k).versions.push_back(Version {
                 order,
                 event: Arc::new(e),
             })
@@ -1521,7 +1560,7 @@ fn rollback_and_snapshot() {
     };
     assert!(s.apply(&c, true, &mut vec![]).is_err());
     assert_eq!(s.rev, 1);
-    assert!(s.events(0, &[], &[0]).is_empty());
+    assert!(s.events(0, &[], &[0], false).is_empty());
     c.op = Some(put(0));
     s.apply(&c, true, &mut vec![]).unwrap();
     let captured = s.capture();
@@ -1595,6 +1634,87 @@ mod tests {
     }
 
     #[test]
+    fn slim_history_preserves_live_and_replayed_previous_values() {
+        let key = b"/keyspaces/tidb/1/x";
+        let mut s = Shard::new(100);
+        let watch = |s: &mut Shard, start_revision| {
+            let (tx, rx) = Sink::channel();
+            s.watch(
+                WatchCreateRequest {
+                    key: key.into(),
+                    start_revision,
+                    prev_kv: true,
+                    ..Default::default()
+                },
+                tx,
+                false,
+                false,
+            );
+            rx
+        };
+        let mut live = watch(&mut s, 0);
+        let mut dispatches = vec![];
+        for value in [Some(b"v1"), Some(b"v2"), None, Some(b"v3")] {
+            let mut cmd = put(key, 0);
+            let op = cmd.op.as_mut().unwrap();
+            if let Some(value) = value {
+                op.request_put.as_mut().unwrap().value = value.into();
+            } else {
+                *op = RequestOp {
+                    request_delete_range: Some(DeleteRangeRequest {
+                        key: key.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+            }
+            s.apply(&cmd, false, &mut dispatches).unwrap();
+        }
+        for d in dispatches {
+            d.send();
+        }
+        let slim = s.events(2, key, &[], false);
+        assert_eq!(slim.len(), 4);
+        for (v, e) in s.history(key).versions.iter().zip(&slim) {
+            assert!(v.prev_kv.is_none());
+            assert!(Arc::ptr_eq(&v.event, e));
+        }
+        let image = s.capture().image();
+        assert!(image.events.iter().all(|e| e.prev_kv.is_none()));
+        s.restore(image);
+        let (ks, version, bytes) = s.collect_evictable(0, 1, 4096).pop().unwrap();
+        let stub = ColdStub {
+            object_key: "pack".into(),
+            offset: 0,
+            len: bytes.len() as u32,
+            crc32: crc32fast::hash(&bytes),
+        };
+        assert_eq!(
+            s.commit_evictions(vec![(ks.clone(), version, stub.clone())], 0),
+            1
+        );
+        assert!(s.install_rehydrated(&ks, &stub, &bytes).unwrap());
+        let mut replay = watch(&mut s, 2);
+        for (event, prev) in slim
+            .iter()
+            .zip([None, slim[0].kv.clone(), slim[1].kv.clone(), None])
+        {
+            let expected = Event {
+                prev_kv: prev,
+                ..(**event).clone()
+            };
+            for rx in [&mut live, &mut replay] {
+                let mut buf = BytesMut::new();
+                rx.try_recv().unwrap().encode_into(&mut buf);
+                let response =
+                    WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap();
+                assert_eq!(response.events, std::slice::from_ref(&expected));
+            }
+        }
+        assert!(live.is_empty() && replay.is_empty());
+    }
+
+    #[test]
     fn replay_limits_history_to_the_watch_range() {
         let mut s = Shard::new(100);
         s.apply(&put(b"/keyspaces/tidb/2/x", 0), false, &mut vec![])
@@ -1615,7 +1735,7 @@ mod tests {
             s.apply(&put(key, 0), false, &mut vec![]).unwrap();
         }
         let replay = |key: &[u8], end: &[u8]| {
-            s.events(4, key, end)
+            s.events(4, key, end, false)
                 .into_iter()
                 .map(|e| {
                     let kv = e.kv.as_ref().unwrap();
@@ -1773,7 +1893,7 @@ mod tests {
             let result = s.apply(&txn, false, &mut vec![]);
             if revision > 0 {
                 assert_eq!(result, Err(future()));
-                assert!(s.events(0, &[], &[0]).is_empty());
+                assert!(s.events(0, &[], &[0], false).is_empty());
             } else {
                 assert_eq!(result, Ok(vec![]));
                 assert_eq!(s.rev, 2);
@@ -1818,7 +1938,7 @@ mod tests {
                 second.events.unwrap().encoded()
             ));
         }
-        let event = s.events(s.rev, b"x", &[]).pop().unwrap();
+        let event = s.events(s.rev, b"x", &[], true).pop().unwrap();
         assert!(event.prev_kv.is_some());
         for watch_id in 1..=4 {
             let mut expected = (*event).clone();
