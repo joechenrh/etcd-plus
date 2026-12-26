@@ -1011,19 +1011,12 @@ impl Engine {
         }
         let mut claimed = Vec::new();
         for id in leases {
-            if self.leases.locate(id) == Some(i) {
-                continue;
-            }
-            let grant = match self.claim_lease(id, i).await {
-                Ok((node, bytes)) => {
+            match self.claim_lease(id, i).await {
+                Ok(Some((node, grant))) => {
                     claimed.push((id, node));
-                    LeaseGrantRequest::decode(bytes.as_slice()).map_err(|_| unavailable())
+                    c.grants.push(grant);
                 }
-                Err((status::NOT_FOUND, _)) => continue,
-                Err(err) => Err(err),
-            };
-            match grant {
-                Ok(grant) => c.grants.push(grant),
+                Ok(None) | Err((status::NOT_FOUND, _)) => continue,
                 Err(err) => {
                     for (id, node) in claimed {
                         self.finish_claim(node, id, i, false).await;
@@ -1153,9 +1146,6 @@ impl Group {
         let shard = self.id as usize;
         let previous = e.leaders[shard].swap(leader, Ordering::Relaxed);
         if previous != leader {
-            if previous != 0 {
-                e.leases.clear_claims(shard);
-            }
             metrics::CHANGES.fetch_add(1, Ordering::Relaxed);
         }
     }

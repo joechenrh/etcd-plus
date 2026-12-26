@@ -226,7 +226,7 @@ impl TxnRequest {
             &self.failure
         };
         for (op, reply) in ops.iter().zip(&response.responses) {
-            if let Some(put) = &op.request_put {
+            if let (Some(put), Some(_)) = (&op.request_put, &reply.response_put) {
                 if put.lease != 0 && !put.ignore_lease {
                     leases.insert(put.lease);
                 }
@@ -243,7 +243,7 @@ impl RequestOp {
             f(&r.key, &r.range_end, None)
         }
         if let Some(p) = &self.request_put {
-            f(&p.key, &[], Some(p.lease))
+            f(&p.key, &[], Some(if p.ignore_lease { 0 } else { p.lease }))
         }
         if let Some(d) = &self.request_delete_range {
             f(&d.key, &d.range_end, Some(0))
@@ -2267,6 +2267,13 @@ mod tests {
             compare: vec![absent],
             success: vec![
                 put(b"x", 1).op.unwrap(),
+                RequestOp {
+                    request_range: Some(RangeRequest {
+                        key: b"x".to_vec(),
+                        ..Default::default()
+                    }),
+                    ..put(b"z", 4).op.unwrap()
+                },
                 RequestOp {
                     request_txn: Some(nested),
                     ..Default::default()
