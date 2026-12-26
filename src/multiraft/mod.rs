@@ -71,8 +71,6 @@ impl Record {
         };
         let mut records = Vec::new();
         let mut size = record.encoded_len();
-        // Each request fits on its own. Reserve HardState space until we
-        // know which record will contain the last entry.
         for entry in entries {
             let len = prost::encoding::message::encoded_len(3, &entry);
             if size + len > MAX_RECORD_BYTES {
@@ -81,6 +79,10 @@ impl Record {
                     hs: record.hs.take(),
                     ..Default::default()
                 };
+                record.hs = next.hs.clone();
+                if let Some(hs) = &mut record.hs {
+                    hs.commit = hs.commit.min(record.entries.last().unwrap().index);
+                }
                 records.push(record);
                 record = next;
                 size = record.encoded_len();
@@ -236,14 +238,17 @@ fn retired_seq(dir: &std::path::Path, i: usize) -> Option<u64> {
     }
 }
 
-fn retire_shard(e: &Engine, i: usize, seq: u64) {
+async fn retire_shard(e: &Engine, i: usize, seq: u64) {
     // The active WAL may still contain a suffix of the retired log after GC.
     let dir = e.cfg.dir.join("snap");
-    write_checkpoint_file(&dir, &format!("{i}.retired"), &seq.to_le_bytes()).unwrap();
-    if let Err(err) = fs::remove_file(dir.join(format!("{i}.snap"))) {
-        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
-    }
-    fs::File::open(dir).unwrap().sync_all().unwrap();
+    tokio::task::spawn_blocking(move || {
+        write_checkpoint_file(&dir, &format!("{i}.retired"), &seq.to_le_bytes()).unwrap();
+        if let Err(err) = fs::remove_file(dir.join(format!("{i}.snap"))) {
+            assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        }
+    })
+    .await
+    .unwrap();
     e.disk.send(Write::Checkpoint(i as u32, seq)).unwrap();
 }
 
@@ -529,14 +534,14 @@ impl Engine {
         cfg: &Config,
         dir: &std::path::Path,
         initial: &Membership,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         for entry in fs::read_dir(&cfg.dir)?.chain(fs::read_dir(dir)?) {
             let path = entry?.path();
             if path
                 .extension()
                 .is_some_and(|ext| ext == "wal" || ext == "snap")
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         let s3 = cfg.s3.as_ref().unwrap();
@@ -579,10 +584,10 @@ impl Engine {
                 restored.push((i, bytes));
             }
         }
-        for (i, bytes) in restored {
-            write_snapshot(dir, i, &bytes)?;
+        for (i, bytes) in &restored {
+            write_snapshot(dir, *i, bytes)?;
         }
-        Ok(())
+        Ok(!restored.is_empty())
     }
 
     async fn recover(
@@ -620,23 +625,22 @@ impl Engine {
         let dir = cfg.dir.join("snap");
         fs::create_dir_all(&dir).unwrap();
         fs::File::open(&cfg.dir).unwrap().sync_all().unwrap();
-        if cfg.s3_restore {
-            Self::restore_checkpoints(&cfg, &dir, &initial)
+        let s3_restored = cfg.s3_restore
+            && Self::restore_checkpoints(&cfg, &dir, &initial)
                 .await
                 .expect("S3 checkpoint restore failed");
-        }
         for i in 0..n {
             let store = MemStorage::new();
             let mut s = Shard::new(cfg.retain);
             let mut path = dir.join(format!("{i}.snap"));
-            if !path.try_exists().unwrap() {
-                if let Some(last) = retired_seq(&dir, i) {
-                    seq[i] = last;
-                    checkpoints.insert(i as u32, last);
-                    retired.insert(i);
-                } else {
-                    path = cfg.dir.join(format!("{i}.snap"))
-                }
+            let retired_at = retired_seq(&dir, i);
+            if retired_at.is_none() && !path.try_exists().unwrap() {
+                path = cfg.dir.join(format!("{i}.snap"));
+            }
+            if let Some(last) = retired_at {
+                seq[i] = last;
+                checkpoints.insert(i as u32, last);
+                retired.insert(i);
             }
             if path.try_exists().unwrap() {
                 let bytes = fs::read(path).unwrap();
@@ -657,16 +661,19 @@ impl Engine {
                 } else {
                     Record::decode(bytes.as_slice()).unwrap()
                 };
-                let snap = r.snap.unwrap();
-                let mut image = Image::decode(snap.data.as_slice()).unwrap();
-                memberships[i] = image.membership.take().unwrap_or_else(|| initial.clone());
-                memberships[i].validate(&snap);
-                s.restore(image);
-                store.wl().apply_snapshot(snap).unwrap();
-                store.wl().append(&r.entries).unwrap();
-                store.wl().set_hardstate(r.hs.unwrap());
-                seq[i] = r.seq;
-                checkpoints.insert(i as u32, r.seq);
+                if retired_at.is_none_or(|last| r.seq > last) {
+                    retired.remove(&i);
+                    let snap = r.snap.unwrap();
+                    let mut image = Image::decode(snap.data.as_slice()).unwrap();
+                    memberships[i] = image.membership.take().unwrap_or_else(|| initial.clone());
+                    memberships[i].validate(&snap);
+                    s.restore(image);
+                    store.wl().apply_snapshot(snap).unwrap();
+                    store.wl().append(&r.entries).unwrap();
+                    store.wl().set_hardstate(r.hs.unwrap());
+                    seq[i] = r.seq;
+                    checkpoints.insert(i as u32, r.seq);
+                }
             }
             bound.extend(s.leases.keys().map(|&id| (id, i)));
             states.push(Arc::new(RwLock::new(s)));
@@ -705,9 +712,10 @@ impl Engine {
                 let control = states[0].read().unwrap();
                 if let Some(t) = &control.topology {
                     // A placement may already name a target that has no snapshot yet.
-                    if cfg.replication_factor > 0 {
+                    if cfg.replication_factor > 0 && !s3_restored {
                         continue;
                     }
+                    m.max_id = original.max_id;
                     m.members = t.shards[i]
                         .voters
                         .iter()
@@ -1776,12 +1784,11 @@ impl Group {
             self.node.on_persist_ready(number);
         }
         if let Some(p) = self.persisting.back() {
-            // on_persist_ready advances Raft's persisted index after local sync.
-            // Membership also needs the HardState commit for recovery.
-            if committed.iter().any(|ent| {
-                ent.index > self.node.raft.raft_log.persisted
-                    || ent.get_entry_type() == EntryType::EntryConfChange
-            }) {
+            // Membership needs the HardState commit for recovery.
+            if committed
+                .iter()
+                .any(|ent| ent.get_entry_type() == EntryType::EntryConfChange)
+            {
                 self.deferred.get_or_insert_default().0 = p.number;
             }
             if let Some((_, entries)) = &mut self.deferred {
@@ -1980,21 +1987,23 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                     continue;
                 }
                 retiring.remove(&i);
-                retire_shard(&e, i, g.seq);
-                e.local[i].store(false, Ordering::Relaxed);
-                e.leaders[i].store(0, Ordering::Relaxed);
-                let mut state = g.state.write().unwrap();
-                e.leases.unbind_shard(i);
-                e.lease_states[i].lease_until_ns.store(0, Release);
-                state.cancel_all_watches();
-                let (replacement, dropped_cold) = state.replacement();
-                *state = replacement;
-                metrics::COLD_KEYSPACES.fetch_sub(dropped_cold, Ordering::Relaxed);
-                e.lease_states[i].set_applied(0);
-                drop(state);
-                e.lease_states[i].term.store(0, Release);
+                let seq = g.seq;
+                {
+                    e.local[i].store(false, Ordering::Relaxed);
+                    e.leaders[i].store(0, Ordering::Relaxed);
+                    let mut state = g.state.write().unwrap();
+                    e.leases.unbind_shard(i);
+                    e.lease_states[i].lease_until_ns.store(0, Release);
+                    state.cancel_all_watches();
+                    let (replacement, dropped_cold) = state.replacement();
+                    *state = replacement;
+                    metrics::COLD_KEYSPACES.fetch_sub(dropped_cold, Ordering::Relaxed);
+                    e.lease_states[i].set_applied(0);
+                    e.lease_states[i].term.store(0, Release);
+                }
                 slots.remove(&i);
                 groups.swap_remove(slot);
+                retire_shard(&e, i, seq).await;
                 if let Some(moved) = groups.get(slot) {
                     slots.insert(moved.id as usize, slot);
                 }
@@ -2111,15 +2120,18 @@ pub(crate) mod tests {
             })
             .collect();
         let hs = HardState {
+            term: 5,
+            vote: 2,
             commit: 3,
-            ..Default::default()
         };
         let records = Record::from_ready(&mut seq, entries, Some(hs.clone()));
         assert_eq!(records.len(), 2);
         assert_eq!(seq, 128);
         assert_eq!(records[0].seq, 127);
         assert_eq!(records[1].seq, 128);
-        assert!(records[0].hs.is_none());
+        let first = records[0].hs.as_ref().unwrap();
+        assert_eq!((first.term, first.vote), (hs.term, hs.vote));
+        assert_eq!(first.commit, records[0].entries.last().unwrap().index);
         assert_eq!(records[1].hs, Some(hs));
         assert_eq!(
             records
@@ -2421,6 +2433,106 @@ pub(crate) mod tests {
         assert!(snapshots.join("0.snap").exists());
         assert!(!snapshots.join("1.snap").exists());
         assert!(snapshots.join("2.snap").exists());
+    }
+
+    #[tokio::test]
+    async fn sparse_restore_bootstraps_missing_data_checkpoint() {
+        let (endpoint, _) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.shards = 3;
+        cfg.replication_factor = 1;
+        cfg.s3_restore = true;
+        cfg.s3 = Some(s3.clone());
+        let membership = Membership {
+            max_id: 4,
+            members: (1..=2)
+                .map(|id| PeerInfo {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mut state = Shard::new(cfg.retain);
+        state.topology = Some(Topology {
+            version: 2,
+            shards: vec![
+                membership.placement(0),
+                ShardPlacement {
+                    shard: 1,
+                    voters: vec![2],
+                },
+                ShardPlacement {
+                    shard: 2,
+                    voters: vec![1],
+                },
+            ],
+        });
+        let mut snap = Snapshot {
+            data: state
+                .capture()
+                .raft_image(membership, |_| unreachable!())
+                .unwrap()
+                .encode_to_vec(),
+            ..Default::default()
+        };
+        let meta = snap.mut_metadata();
+        meta.index = 1;
+        meta.term = 1;
+        meta.mut_conf_state().voters = vec![1, 2];
+        let record = Record {
+            seq: 1,
+            snap: Some(snap),
+            hs: Some(HardState {
+                term: 1,
+                commit: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s3.put_object(&checkpoint_key(0), &record.encode_to_vec())
+            .await
+            .unwrap();
+        let (e, workers) = Engine::recover(Arc::new(cfg), 1).await;
+        assert!(!e.is_local_shard(1));
+        assert!(e.is_local_shard(2));
+        assert_eq!(e.memberships.read().unwrap()[2].max_id, 4);
+        for (groups, rx) in workers {
+            tokio::spawn(worker(e.clone(), groups, rx));
+        }
+        e.execute(RequestOp {
+            request_put: Some(PutRequest {
+                key: b"/keyspaces/tidb/3/k".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(lock_shard(&e, 2).rev, 2);
+    }
+
+    #[tokio::test]
+    async fn retirement_marker_supersedes_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.shards = 2;
+        let snaps = dir.path().join("snap");
+        fs::create_dir(&snaps).unwrap();
+        write_checkpoint_file(&snaps, "1.retired", &5u64.to_le_bytes()).unwrap();
+        write_snapshot(
+            &snaps,
+            1,
+            &Record {
+                seq: 5,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        assert!(!e.is_local_shard(1));
     }
 
     #[tokio::test]

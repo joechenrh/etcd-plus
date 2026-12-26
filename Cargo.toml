@@ -23,5 +23,6 @@ object_store = { version = "=0.14.2", features = ["aws"] }
 url = "2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 rcgen = "0.13"

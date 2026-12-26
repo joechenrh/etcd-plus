@@ -213,11 +213,18 @@ async fn writer(
     rpc_rx: &mut mpsc::Receiver<Packet>,
 ) -> io::Result<()> {
     let mut buf = Vec::new();
-    while let Some(p) = tokio::select! {
-        biased;
-        p = raft_rx.recv() => p,
-        p = rpc_rx.recv() => p,
-    } {
+    loop {
+        let Some(p) = (tokio::select! {
+            biased;
+            p = raft_rx.recv() => p,
+            p = rpc_rx.recv() => p,
+            _ = sleep(Duration::from_secs(3)) => {
+                s.write_all(&0u32.to_be_bytes()).await?;
+                continue;
+            }
+        }) else {
+            break;
+        };
         buf.clear();
         let mut sent = Vec::new();
         sent.extend(p.sent);
@@ -242,6 +249,9 @@ async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io
     let mut s = tokio::io::BufReader::with_capacity(64 << 10, s);
     loop {
         let n = timeout(Duration::from_secs(10), s.read_u32()).await?? as usize;
+        if n == 0 {
+            continue;
+        }
         if !(13..=128 << 20).contains(&n) {
             return Ok(());
         }
@@ -334,6 +344,22 @@ mod tests {
             assert_eq!(PacketKind::try_from(byte), Ok(kind));
         }
         assert!(PacketKind::try_from(7).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connection_survives_read_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (tx, rx) = tokio::io::duplex(128);
+        let (input, _output) = tokio::io::split(Box::new(rx) as Socket);
+        let (_raft, mut raft_rx) = mpsc::channel(1);
+        let (_rpc, mut rpc_rx) = mpsc::channel(1);
+        tokio::select! {
+            result = writer(tx, &mut raft_rx, &mut rpc_rx) => panic!("{result:?}"),
+            result = reader(e, 2, input) => panic!("{result:?}"),
+            _ = sleep(Duration::from_secs(25)) => {}
+        }
     }
 
     #[tokio::test]

@@ -171,6 +171,16 @@ pub struct Topology {
     pub shards: Vec<ShardPlacement>,
 }
 
+impl Topology {
+    fn voters_in(&self, intent: &ReconfigIntent) -> bool {
+        self.shards
+            .iter()
+            .skip(1)
+            .flat_map(|s| &s.voters)
+            .all(|v| intent.members.iter().any(|m| m.id == *v))
+    }
+}
+
 const TOPOLOGY_KEY: &str = "/_etcd_plus/topology";
 const INTENT_KEY: &str = "/_etcd_plus/membership/intent";
 
@@ -1183,6 +1193,16 @@ impl Shard {
             if topo.version != self.topology.as_ref().map_or(1, |old| old.version + 1) {
                 return Err((status::UNAVAILABLE, "topology changed concurrently".into()));
             }
+            if self
+                .intent
+                .as_ref()
+                .is_some_and(|intent| !topo.voters_in(intent))
+            {
+                return Err((
+                    status::FAILED_PRECONDITION,
+                    "target member is not in cluster membership".into(),
+                ));
+            }
             self.topology = Some(topo.clone());
             return Ok(vec![]);
         }
@@ -1192,6 +1212,16 @@ impl Shard {
                 return Err((
                     status::UNAVAILABLE,
                     "membership changed concurrently".into(),
+                ));
+            }
+            if self
+                .topology
+                .as_ref()
+                .is_some_and(|topo| !topo.voters_in(intent))
+            {
+                return Err((
+                    status::FAILED_PRECONDITION,
+                    "member still hosts data shards; rebalance before removing".into(),
                 ));
             }
             self.intent = Some(Arc::new(intent.clone()));
@@ -1671,6 +1701,54 @@ fn rollback_and_snapshot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_and_removal_are_checked_in_commit_order() {
+        let placement = |id, version| Command {
+            topology: Some(Topology {
+                version,
+                shards: vec![
+                    ShardPlacement {
+                        shard: 0,
+                        voters: vec![1, 2],
+                    },
+                    ShardPlacement {
+                        shard: 1,
+                        voters: vec![id],
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let intent = |ids: &[u64], version| Command {
+            intent: Some(ReconfigIntent {
+                version,
+                members: ids
+                    .iter()
+                    .map(|&id| PeerInfo {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        };
+        let mut state = Shard::new(2);
+        let mut apply = |cmd| state.apply(&cmd, true, &mut vec![]);
+        apply(placement(2, 1)).unwrap();
+        assert_eq!(
+            apply(intent(&[1], 1)).unwrap_err().0,
+            status::FAILED_PRECONDITION
+        );
+        apply(placement(1, 2)).unwrap();
+        apply(intent(&[1], 1)).unwrap();
+        assert_eq!(
+            apply(placement(2, 3)).unwrap_err().0,
+            status::FAILED_PRECONDITION
+        );
+        apply(intent(&[1, 2], 2)).unwrap();
+        apply(placement(2, 3)).unwrap();
+    }
 
     #[test]
     fn membership_intent_survives_only_raft_snapshots() {

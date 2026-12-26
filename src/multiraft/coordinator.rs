@@ -87,6 +87,7 @@ impl Engine {
                 }
             }
         }
+        let removing = matches!(change, MemberChange::Remove(_));
         let (id, intent) = {
             let state = self.states[0].read().unwrap();
             let memberships = self.memberships.read().unwrap();
@@ -135,6 +136,9 @@ impl Engine {
                 },
             )
         };
+        if removing && self.cfg.replication_factor == 0 {
+            self.remove_from_placements(id).await?;
+        }
         self.call(
             0,
             Command {
@@ -156,6 +160,26 @@ impl Engine {
         })
         .await
         .map_err(|_| unavailable())
+    }
+
+    async fn remove_from_placements(&self, id: u64) -> Result<(), Error> {
+        let Some(mut topology) = self.states[0].read().unwrap().topology.clone() else {
+            return Ok(());
+        };
+        for shard in topology.shards.iter_mut().skip(1) {
+            shard.voters.retain(|&v| v != id);
+        }
+        topology.version += 1;
+        self.call(
+            0,
+            Command {
+                topology: Some(topology),
+                ..Default::default()
+            },
+            false,
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn rebalance(
@@ -291,7 +315,13 @@ impl Engine {
                     .zip(&t.shards)
                     .any(|(m, p)| m.members.iter().map(|p| p.id).ne(p.voters.iter().copied()))
             });
-            changed.then(|| Topology {
+            // Publishing intermediate memberships can reintroduce a voter pending removal.
+            let pending = state.intent.as_ref().is_some_and(|intent| {
+                memberships[..managed]
+                    .iter()
+                    .any(|m| intent.pending_change(m).is_some())
+            });
+            (changed && !pending).then(|| Topology {
                 version: old.map_or(1, |t| t.version + 1),
                 shards: memberships
                     .iter()
@@ -821,6 +851,7 @@ mod tests {
                 version: 1,
                 members,
             };
+            leader.remove_from_placements(removed).await.unwrap();
             let change = intent.pending_change(&leader.memberships.read().unwrap()[0]);
             leader
                 .call(
