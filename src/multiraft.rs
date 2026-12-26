@@ -487,6 +487,9 @@ impl Engine {
         i: usize,
         targets: impl Fn(&Shard) -> Vec<(Arc<str>, ColdStub)>,
     ) -> Result<(), Error> {
+        if self.cfg.s3.is_none() {
+            return Ok(());
+        }
         // Long exports and compactions can outlast the idle timeout. Keep earlier
         // ranges resident until the last fetch completes.
         let mut guard = None;
@@ -1779,7 +1782,8 @@ async fn writer(
     Ok(())
 }
 
-async fn reader(e: Arc<Engine>, peer: u64, mut s: tokio::io::ReadHalf<Socket>) -> io::Result<()> {
+async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io::Result<()> {
+    let mut s = tokio::io::BufReader::with_capacity(64 << 10, s);
     loop {
         let n = s.read_u32().await? as usize;
         if !(13..=128 << 20).contains(&n) {

@@ -135,6 +135,10 @@ async fn rpc<T: Message + Default>(
         .body(())?;
     let (res, mut send) = client.send_request(req, false)?;
     send.send_data(frame(&q.encode_to_vec()), true)?;
+    unary_response(res).await
+}
+
+async fn unary_response<T: Message + Default>(res: h2::client::ResponseFuture) -> Result<T> {
     let mut body = res.await?.into_body();
     let mut bytes = bytes::BytesMut::new();
     while let Some(chunk) = body.data().await {
@@ -587,6 +591,47 @@ async fn mtls_rotation_and_metrics() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn multiplexed_range_burst() -> Result<()> {
+    let mut c = Cluster::new(false);
+    c.launch();
+    let addr = &c.addrs[0];
+    let range = RangeRequest {
+        key: key(1),
+        serializable: true,
+        ..Default::default()
+    };
+    let _: RangeResponse = call(addr, "KV/Range", range.clone()).await;
+    // Allow responses to arrive out of order without exhausting the client DATA budget.
+    let (mut client, conn) = h2::client::Builder::new()
+        .initial_connection_window_size(4 << 20)
+        .handshake(TcpStream::connect(addr).await?)
+        .await?;
+    let data = frame(&range.encode_to_vec());
+    let mut responses = Vec::new();
+    // Queue the entire burst before driving the connection so handlers cannot
+    // drain individual DATA frames as we enqueue them.
+    for _ in 0..256 {
+        let req = http::Request::post("http://localhost/etcdserverpb.KV/Range")
+            .header("content-type", "application/grpc")
+            .body(())?;
+        let (res, mut send) = client.send_request(req, false)?;
+        send.send_data(data.slice(..5), false)?;
+        send.send_data(data.slice(5..), true)?;
+        responses.push(res);
+    }
+    let driver = tokio::spawn(conn);
+    timeout(Duration::from_secs(10), async {
+        for res in responses {
+            unary_response::<RangeResponse>(res).await?;
+        }
+        drop(client);
+        driver.await??;
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]

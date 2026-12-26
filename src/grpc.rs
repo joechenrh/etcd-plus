@@ -288,8 +288,10 @@ pub async fn serve(listener: TcpListener, e: Arc<Engine>) {
                 return;
             };
             let Ok(mut conn) = h2::server::Builder::new()
-                .initial_window_size(65535)
-                .initial_connection_window_size(65535)
+                .max_concurrent_streams(1024)
+                .initial_window_size(256 << 10)
+                // h2 sizes its small DATA frame budget from the connection window.
+                .initial_connection_window_size(4 << 20)
                 .handshake(socket)
                 .await
             else {
