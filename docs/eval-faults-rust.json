@@ -1,33 +1,33 @@
 [
   {
     "cycles_while_down": [
-      161,
-      87,
-      161
+      150,
+      82,
+      184
     ],
-    "elapsed_ms": 21644,
+    "elapsed_ms": 21277,
     "pass": true,
-    "retries": 75,
+    "retries": 0,
     "scenario": "rolling",
-    "verified_per_node": 1060
+    "verified_per_node": 1055
   },
   {
-    "elapsed_ms": 5431,
+    "elapsed_ms": 4586,
     "leased": 167,
     "pass": true,
     "scenario": "crash",
     "verified_per_node": 500
   },
   {
-    "a_accepted": 49984,
+    "a_accepted": 40747,
     "a_other_errors": 0,
-    "a_rejected": 88710,
-    "b_cycles": 603,
+    "a_rejected": 40358,
+    "b_cycles": 507,
     "b_errors": 0,
-    "b_p50_ms": 3.239847,
-    "b_p95_ms": 6.037257,
-    "b_p99_ms": 10.994572,
-    "elapsed_ms": 5210,
+    "b_p50_ms": 4.404467,
+    "b_p95_ms": 7.601988,
+    "b_p99_ms": 11.081662,
+    "elapsed_ms": 5233,
     "pass": true,
     "scenario": "isolation",
     "shard": 12,
@@ -37,12 +37,12 @@
     ]
   },
   {
-    "attached_ms": 30,
+    "attached_ms": 50,
     "deletes": 500,
-    "elapsed_ms": 4136,
-    "last_delete_ms": 2049,
+    "elapsed_ms": 4221,
+    "last_delete_ms": 2088,
     "pass": true,
     "scenario": "expiry",
-    "shard_revision_batches": 16
+    "shard_revision_batches": 32
   }
 ]
