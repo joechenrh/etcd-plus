@@ -11,7 +11,10 @@ use std::{
     collections::{HashMap, VecDeque},
     fs, io,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{
+            AtomicBool, AtomicU64, Ordering,
+            Ordering::{Acquire, Release},
+        },
         Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
@@ -316,7 +319,39 @@ struct Claim {
     shard: usize,
     claimed_at: Instant,
 }
+
+struct LeaseState {
+    lease_until_ns: AtomicU64,
+    lead_commit: AtomicU64,
+    applied: AtomicU64,
+    applied_tx: watch::Sender<u64>,
+}
+
+impl LeaseState {
+    fn new() -> Self {
+        Self {
+            lease_until_ns: AtomicU64::new(0),
+            lead_commit: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
+            applied_tx: watch::Sender::new(0),
+        }
+    }
+
+    fn set_applied(&self, index: u64) {
+        if self.applied.load(Ordering::Relaxed) != index {
+            self.applied.store(index, Release);
+            self.applied_tx.send_replace(index);
+        }
+    }
+
+    fn is_ready(&self, now_ns: u64) -> bool {
+        self.lease_until_ns.load(Acquire) > now_ns
+            && self.lead_commit.load(Acquire) <= self.applied.load(Acquire)
+    }
+}
+
 pub struct Engine {
+    lease_states: Vec<LeaseState>,
     uploads: Vec<Arc<Upload>>,
     rehydrating: Flights,
     rehydrate_limit: Arc<Semaphore>,
@@ -909,7 +944,7 @@ impl Engine {
         let _guard = self.changes.lock().await;
         let topology = {
             let state = self.states[0].read().unwrap();
-            if !state.has_valid_lease() {
+            if !self.lease_states[0].is_ready(self.now_ns()) {
                 return;
             }
             let old = state.topology.as_ref();
@@ -946,7 +981,7 @@ impl Engine {
             let current = self.states[0].read().unwrap().topology.clone();
             if let Some(t) = current {
                 for target in t.shards.iter().skip(1) {
-                    if !self.states[0].read().unwrap().has_valid_lease() {
+                    if !self.lease_states[0].is_ready(self.now_ns()) {
                         return;
                     }
                     let _ = self.reconcile_placement(target).await;
@@ -956,7 +991,7 @@ impl Engine {
         for i in 0..self.managed_shards() {
             let change = {
                 let state = self.states[0].read().unwrap();
-                if !state.has_valid_lease() {
+                if !self.lease_states[0].is_ready(self.now_ns()) {
                     return;
                 }
                 let Some(intent) = &state.intent else { return };
@@ -1215,6 +1250,7 @@ impl Engine {
             leaders: (0..n).map(|_| AtomicU64::new(0)).collect(),
             bound: RwLock::new(bound),
             epoch: Instant::now(),
+            lease_states: (0..n).map(|_| LeaseState::new()).collect(),
             workers,
             states,
             disk,
@@ -1228,6 +1264,9 @@ impl Engine {
         });
         // Replay committed configuration changes before accepting MemberList.
         for gs in &mut groups {
+            for g in gs.iter() {
+                e.lease_states[g.id as usize].set_applied(g.applied);
+            }
             flush(&e, gs).await;
         }
         (e, groups.into_iter().zip(inputs).collect())
@@ -1302,6 +1341,10 @@ impl Engine {
         self.workers[i % self.workers.len()]
             .send((i, input))
             .unwrap()
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
     }
 
     fn is_local_shard(&self, i: usize) -> bool {
@@ -1390,10 +1433,20 @@ impl Engine {
             sleep(Duration::from_millis(20)).await;
         }
         self.ensure_hot_for_command(i, &c).await?;
-        if c.is_read() {
-            let state = self.hot_read(i, &c).await?;
-            if state.has_valid_lease() {
-                return state.read(&c);
+        if c.is_read() && self.is_local_shard(i) {
+            let ls = &self.lease_states[i];
+            if ls.lease_until_ns.load(Acquire) > self.now_ns() {
+                let target = ls.lead_commit.load(Acquire);
+                if ls.applied.load(Acquire) < target {
+                    let mut rx = ls.applied_tx.subscribe();
+                    let _ = timeout(Duration::from_millis(50), rx.wait_for(|&a| a >= target)).await;
+                }
+                let state = self.hot_read(i, &c).await?;
+                if ls.lease_until_ns.load(Acquire) > self.now_ns()
+                    && ls.applied.load(Acquire) >= target
+                {
+                    return state.read(&c);
+                }
             }
         }
         let mut permits = vec![];
@@ -1851,7 +1904,8 @@ impl Command {
 }
 
 fn quorum_time(ack: &HashMap<u64, Instant>, voters: usize) -> Option<Instant> {
-    let mut times: Vec<_> = ack.values().copied().collect();
+    // The leader counts itself without waiting for a response.
+    let mut times: Vec<_> = ack.values().copied().chain([Instant::now()]).collect();
     times.sort_unstable_by(|a, b| b.cmp(a));
     times.get(voters / 2).copied()
 }
@@ -1928,7 +1982,7 @@ impl Group {
     }
 
     fn update_membership(&mut self, e: &Arc<Engine>) {
-        self.invalidate_quorum();
+        self.invalidate_quorum(e);
         e.memberships.write().unwrap()[self.id as usize] = self.membership.clone();
         e.refresh_peers();
     }
@@ -1989,31 +2043,34 @@ impl Group {
         }
     }
 
-    fn invalidate(&mut self) {
-        self.invalidate_quorum();
+    fn invalidate(&mut self, e: &Engine) {
+        self.invalidate_quorum(e);
         self.pending.retain(|_, (_, c, _)| !c.renew);
         for l in self.state.write().unwrap().leases.values() {
             l.clear_expiring();
         }
     }
 
-    fn invalidate_quorum(&mut self) {
+    fn invalidate_quorum(&mut self, e: &Engine) {
         self.ack.clear();
-        self.state.write().unwrap().lease_until = None;
+        e.lease_states[self.id as usize]
+            .lease_until_ns
+            .store(0, Release);
     }
 
-    fn publish(&mut self, e: &Engine) {
-        if !self.leader() {
-            return;
-        }
-        self.ack.insert(e.cfg.id, Instant::now());
-        let mut state = self.state.write().unwrap();
-        state.lead_commit_index = self.node.raft.raft_log.committed;
-        state.applied = self.applied;
-        if self.node.raft.apply_to_current_term() {
-            state.lease_until = quorum_time(&self.ack, self.membership.members.len())
-                .map(|t| t + Duration::from_millis(450));
-        }
+    fn publish(&self, e: &Engine) {
+        let ls = &e.lease_states[self.id as usize];
+        let until_ns = if self.leader() && self.node.raft.apply_to_current_term() {
+            quorum_time(&self.ack, self.membership.members.len())
+                .map(|t| t + Duration::from_millis(450))
+                .filter(|&until| until > Instant::now())
+                .map_or(0, |until| until.duration_since(e.epoch).as_nanos() as u64)
+        } else {
+            0
+        };
+        ls.lead_commit
+            .store(self.node.raft.raft_log.committed, Release);
+        ls.lease_until_ns.store(until_ns, Release);
     }
 
     fn step(&mut self, e: &Engine, mut m: Message) {
@@ -2026,7 +2083,7 @@ impl Group {
         }
         let was_leader = self.leader();
         if was_leader && m.term > self.node.raft.term {
-            self.invalidate_quorum()
+            self.invalidate_quorum(e)
         }
         let response = matches!(kind, MsgAppendResponse | MsgHeartbeatResponse);
         let request = matches!(kind, MsgAppend | MsgHeartbeat);
@@ -2036,7 +2093,11 @@ impl Group {
         } else {
             None
         };
-        if was_leader && response && m.term == self.node.raft.term && self.membership.contains(from)
+        if was_leader
+            && response
+            && from != e.cfg.id
+            && m.term == self.node.raft.term
+            && self.membership.contains(from)
         {
             if kind == MsgHeartbeatResponse && m.reject {
                 if let Some(progress) = self.node.raft.mut_prs().get_mut(from) {
@@ -2084,7 +2145,7 @@ impl Group {
             }
         }
         if was_leader && !self.leader() {
-            self.invalidate()
+            self.invalidate(e)
         }
         if self.leader() {
             self.publish(e)
@@ -2105,7 +2166,7 @@ impl Group {
             || i == 0
             || e.cfg.replication_factor == 0
             || e.shard_voters(i) != target.voters
-            || !self.state.read().unwrap().has_valid_lease()
+            || !e.lease_states[i].is_ready(e.now_ns())
         {
             return Err(unavailable());
         }
@@ -2214,7 +2275,7 @@ impl Group {
             .retain(|_, (t, _, _)| t.elapsed() < Duration::from_secs(4));
         if !self.leader() {
             if was_leader {
-                self.invalidate()
+                self.invalidate(e)
             }
             return;
         }
@@ -2268,7 +2329,7 @@ impl Group {
                 MessageType::MsgAppend | MessageType::MsgHeartbeat
             ) && m.context.is_empty()
             {
-                m.context = (e.epoch.elapsed().as_nanos() as u64).to_be_bytes().to_vec()
+                m.context = e.now_ns().to_be_bytes().to_vec()
             }
             let permit = e
                 .peers
@@ -2491,6 +2552,7 @@ impl Group {
             self.node.store().wl().apply_snapshot(s).unwrap();
         }
         self.update_membership(e);
+        e.lease_states[self.id as usize].set_applied(index);
     }
 
     async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Option<Record> {
@@ -2576,6 +2638,7 @@ impl Group {
         if self.applied > log.applied && self.applied <= log.persisted {
             self.node.advance_apply_to(self.applied);
         }
+        e.lease_states[self.id as usize].set_applied(self.applied);
         for (index, key) in std::mem::take(&mut self.reads) {
             if index > self.applied {
                 self.reads.push((index, key));
@@ -2737,7 +2800,9 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 e.leaders[i].store(0, Ordering::Relaxed);
                 let mut state = g.state.write().unwrap();
                 e.bound.write().unwrap().retain(|_, shard| *shard != i);
+                e.lease_states[i].lease_until_ns.store(0, Release);
                 *state = state.replacement();
+                e.lease_states[i].set_applied(0);
                 drop(state);
                 retired.insert(i, g.seq);
                 slots.remove(&i);
@@ -3008,23 +3073,66 @@ mod tests {
     #[test]
     fn lease_requires_recent_majority_and_applied_commit() {
         let now = Instant::now();
-        let mut ack = HashMap::from([(1, now)]);
+        let mut ack = HashMap::new();
         assert_eq!(quorum_time(&ack, 3), None);
         let old = now - Duration::from_secs(1);
         ack.insert(2, old);
         ack.insert(3, now);
         assert_eq!(quorum_time(&ack, 3), Some(now));
         assert_eq!(quorum_time(&ack, 4), Some(old));
-        let mut s = Shard::new(10);
-        s.lease_until = Some(now + Duration::from_millis(450));
-        s.lead_commit_index = 4;
-        assert!(!s.has_valid_lease());
-        s.applied = 4;
-        assert!(s.has_valid_lease());
-        s.lease_until = Some(old);
-        assert!(!s.has_valid_lease());
-        s.lease_until = None;
-        assert!(!s.has_valid_lease());
+        let ls = LeaseState::new();
+        ls.lead_commit.store(4, Release);
+        ls.lease_until_ns.store(450, Release);
+        assert!(!ls.is_ready(1));
+        ls.set_applied(4);
+        assert!(ls.is_ready(1));
+        assert!(!ls.is_ready(450));
+        ls.lease_until_ns.store(0, Release);
+        assert!(!ls.is_ready(0));
+    }
+
+    #[tokio::test]
+    async fn lease_read_waits_for_apply_and_rechecks_leadership() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (mut groups, mut inputs) = workers.pop().unwrap();
+        let ls = &e.lease_states[0];
+        ls.lease_until_ns.store(u64::MAX, Release);
+        let mut cx = Context::from_waker(Waker::noop());
+        let read = || {
+            e.call(
+                0,
+                Command {
+                    export: true,
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+
+        ls.lead_commit.store(1, Release);
+        let mut valid = std::pin::pin!(read());
+        assert!(valid.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(ls.applied_tx.receiver_count(), 1);
+        ls.set_applied(1);
+        assert!(matches!(valid.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        assert!(inputs.is_empty());
+
+        ls.lead_commit.store(2, Release);
+        let mut invalidated = std::pin::pin!(read());
+        assert!(invalidated.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(ls.applied_tx.receiver_count(), 1);
+        assert!(inputs.is_empty());
+        groups[0].invalidate_quorum(&e);
+        ls.set_applied(2);
+        assert!(invalidated.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(inputs.try_recv(), Ok((0, Input::Call(_, _)))));
     }
 
     #[test]
@@ -3450,7 +3558,7 @@ mod tests {
         cfg.s3 = s3;
         let e = Engine::start(Arc::new(cfg), listener).await;
         timeout(Duration::from_secs(10), async {
-            while !e.states[0].read().unwrap().has_valid_lease() {
+            while !e.lease_states[0].is_ready(e.now_ns()) {
                 sleep(Duration::from_millis(10)).await;
             }
         })
@@ -3525,7 +3633,7 @@ mod tests {
         g.request(&e, keep_alive(1), tx);
         assert_eq!(g.node.raft.raft_log.last_index(), before + 1);
         g.node.raft.become_follower(g.term + 1, 0);
-        g.invalidate();
+        g.invalidate(&e);
         assert!(rx.await.is_err());
         assert!(!g.state.read().unwrap().leases[&2].is_expiring());
         fs::remove_dir_all(dir).unwrap();
@@ -3548,13 +3656,13 @@ mod tests {
             .await
             .unwrap();
         }
-        let before = e.states[0].read().unwrap().applied;
+        let before = e.lease_states[0].applied.load(Acquire);
         let renew = |id| e.lease(keep_alive(id), false);
         let (a, b) = tokio::join!(renew(7), renew(8));
         let (tx, rx) = oneshot::channel();
         e.send(0, Input::Call(Box::new(keep_alive(7)), tx));
         rx.await.unwrap().unwrap();
-        assert_eq!(e.states[0].read().unwrap().applied, before);
+        assert_eq!(e.lease_states[0].applied.load(Acquire), before);
         for (id, r) in [(7, a), (8, b)] {
             let ttl = LeaseTimeToLiveResponse::decode(r.unwrap().as_slice()).unwrap();
             assert_eq!((ttl.id, ttl.ttl), (id, 60));
@@ -3964,7 +4072,7 @@ mod tests {
             let leader = loop {
                 if let Some(node) = nodes
                     .iter()
-                    .find(|e| e.states[0].read().unwrap().has_valid_lease())
+                    .find(|e| e.lease_states[0].is_ready(e.now_ns()))
                 {
                     break node;
                 }
@@ -4048,13 +4156,13 @@ mod tests {
         .unwrap();
         let follower = &engines[(leader + 1) % 3];
         timeout(Duration::from_secs(5), async {
-            while !engines[leader].states[0].read().unwrap().has_valid_lease() {
+            while !engines[leader].lease_states[0].is_ready(engines[leader].now_ns()) {
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        assert!(!follower.states[0].read().unwrap().has_valid_lease());
+        assert!(!follower.lease_states[0].is_ready(follower.now_ns()));
         if !restart {
             let peer_id = engines[leader].cfg.id;
             let queue = follower.peers.read().unwrap()[&peer_id].rpc_tx.clone();

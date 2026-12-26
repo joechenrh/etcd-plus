@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, Notify};
 pub const ROOT: &[u8] = b"/keyspaces/tidb/";
@@ -491,9 +491,6 @@ impl Watch {
 
 #[derive(Default)]
 pub struct Shard {
-    pub lease_until: Option<Instant>,
-    pub applied: u64,
-    pub lead_commit_index: u64,
     pub rev: i64,
     floor: i64,
     retain: usize,
@@ -1011,11 +1008,6 @@ impl Shard {
             return Err(invalid("invalid request"));
         }
         Ok(out)
-    }
-
-    pub fn has_valid_lease(&self) -> bool {
-        self.applied >= self.lead_commit_index
-            && self.lease_until.is_some_and(|until| Instant::now() < until)
     }
 
     fn read_op(&self, op: &RequestOp) -> Result<ResponseOp, Error> {
