@@ -4,7 +4,7 @@
 
 [etcd-plus](https://github.com/joechenrh/etcd-plus) replaces a single-Raft-group etcd cluster for multi-tenant metadata workloads where thousands of independent keyspaces share the same cluster hardware. By sharding keyspaces across independent `raft-rs` groups, sharing a preallocated `fdatasync` WAL, and terminating gRPC on an event-driven `tokio + h2` runtime, `etcd-plus` fits far more connections and keyspaces onto the same 3-node footprint.
 
-- **High connection & tenant density:** At 12,000 TCP connections (4,000 dedicated clients), `etcd-plus` uses **83% less peak RSS** (405 MiB vs 2,441 MiB, **6.0× density**) and **54% less server CPU** than etcd v3.5.10.
+- **High connection & tenant density:** At 12,000 TCP connections (4,000 dedicated clients), `etcd-plus` uses **83% less peak RSS** (421 MiB vs 2,462 MiB, **5.8× density**), **54% less server CPU**, and **2.5× lower CAS p99** (4.8 ms vs 12.0 ms) than etcd v3.5.10.
 - **Multi-keyspace isolation & horizontal scale:** Hosts 10,000+ concurrent keyspaces across independent Raft shards with per-keyspace in-flight write quotas; scales beyond 3 nodes via `--replication-factor`, Shard 0 topology routing, and online replica migration (`/admin/rebalance`).
 - **S3-backed cold tiering & checkpoints:** Optionally packs idle keyspaces to S3/MinIO (`--cold-idle-sec`) leaving ~48-byte memory stubs with single-flight `Range GET` rehydration, plus async S3 shard checkpoints and clean-node `--s3-restore`.
 - **etcd v3 compatibility:** Passes **113/113 differential checks** against embedded etcd v3.5.10 through both leader and follower endpoints (transparent forwarding).
@@ -69,14 +69,14 @@ Measured on a single Linux host with **3 server nodes × 2 CPUs each** (`taskset
 
 | Workload | Metric | etcd v3.5.10 | etcd-plus | Delta |
 |---|---|---:|---:|---:|
-| **Dedicated 4,000 clients**<br>(`perks-4000`, 12,000 TCP, 500 CAS/s) | Peak RSS | 2,441 MiB | **405 MiB** | **-83% (6.0×)** |
-| | Server CPU | 584 µs/op | **267 µs/op** | **-54% (2.2×)** |
-| | Read p99 | 39.3 ms | **1.2 ms** | **33× faster** |
-| | CAS p50 / p99 | 1.3 / 115.3 ms | **0.7 / 90.3 ms** | **1.9× p50, -22% p99** |
-| **Shared 10,000 keyspaces**<br>(`multiks-10000`, 32 conns, 2,000 CAS/s, 1k revoke) | Peak RSS | 537 MiB | **187 MiB** | **-65% (2.9×)** |
-| | Read p50 / p99 | 13.3 / 289.9 ms | **0.4 / 101.0 ms** | **33× p50, 2.9× p99** |
-| | CAS p50 / p99 | 11.1 / 322.1 ms | **1.1 / 152.1 ms** | **10× p50, 2.1× p99** |
-| | Revoke storm (1,000) | 270 ms | **71 ms** | **3.8× faster** |
+| **Dedicated 4,000 clients**<br>(`perks-4000`, 12,000 TCP, 500 CAS/s) | Peak RSS | 2,462 MiB | **421 MiB** | **-83% (5.8×)** |
+| | Server CPU | 596 µs/op | **272 µs/op** | **-54% (2.2×)** |
+| | Read p99 | 12.6 ms | **2.2 ms** | **5.7× faster** |
+| | CAS p50 / p99 | 1.3 / 12.0 ms | **0.8 / 4.8 ms** | **1.6× p50, 2.5× p99** |
+| **Shared 10,000 keyspaces**<br>(`multiks-10000`, 32 conns, 2,000 CAS/s, 1k revoke) | Peak RSS | 448 MiB | **202 MiB** | **-55% (2.2×)** |
+| | Read p50 / p99 | 7.0 / 120.0 ms | **0.3 / 6.5 ms** | **23× p50, 18.5× p99** |
+| | CAS p50 / p99 | 5.1 / 103.7 ms | **1.1** / 145.2 ms | **4.6× faster p50** |
+| | Revoke storm (1,000) | 163 ms | **57 ms** | **2.9× faster** |
 
 > See [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for all five workloads, 60-second soak results, and 4 fault-injection scenarios (`rolling`, `crash`, `isolation`, `expiry` — all passing in [docs/eval-faults-rust.json](docs/eval-faults-rust.json)).
 
