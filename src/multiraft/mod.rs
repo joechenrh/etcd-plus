@@ -1014,43 +1014,51 @@ impl Engine {
             if self.leases.locate(id) == Some(i) {
                 continue;
             }
-            let (node, result) = self.claim_lease(id, i).await;
-            match result {
-                Ok(b) => {
-                    c.grants
-                        .push(LeaseGrantRequest::decode(b.as_slice()).map_err(|_| unavailable())?);
+            let grant = match self.claim_lease(id, i).await {
+                Ok((node, bytes)) => {
                     claimed.push((id, node));
+                    LeaseGrantRequest::decode(bytes.as_slice()).map_err(|_| unavailable())
                 }
                 Err((status::NOT_FOUND, _)) => continue,
-                Err(err) => return Err(err),
+                Err(err) => Err(err),
+            };
+            match grant {
+                Ok(grant) => c.grants.push(grant),
+                Err(err) => {
+                    for (id, node) in claimed {
+                        self.finish_claim(node, id, i, false).await;
+                    }
+                    return Err(err);
+                }
             }
         }
-        let is_txn = c.op.as_ref().is_some_and(|op| op.request_txn.is_some());
+        if claimed.is_empty() {
+            return self.call(i, c, false).await;
+        }
+        let txn = c.op.as_ref().unwrap().request_txn.clone();
         let result = self.call(i, c, false).await;
+        let mut attached = HashSet::new();
+        if let (Some(txn), Ok(bytes)) = (&txn, &result) {
+            let response = TxnResponse::decode(bytes.as_slice()).map_err(|_| unavailable())?;
+            txn.attached_leases(&response, &mut attached);
+        }
         for (id, node) in claimed {
-            let local = self.is_local_shard(i);
-            let bound =
-                if (result.is_ok() && !is_txn) || (local && self.leases.locate(id) == Some(i)) {
-                    Some(true)
-                } else {
-                    let lookup = Command {
-                        lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
-                        ..Default::default()
-                    };
-                    match self.call(i, lookup, false).await {
-                        Ok(_) => Some(true),
-                        Err((status::NOT_FOUND, _)) => Some(false),
-                        Err(_) => None,
-                    }
-                };
-            let Some(bound) = bound else { continue };
-            if node == self.cfg.id {
-                self.finalize_claim(id, i, bound);
+            let bound = if result.is_ok() {
+                txn.is_none() || attached.contains(&id)
+            } else if self.leases.locate(id) == Some(i) {
+                true
             } else {
-                let mut data = id.to_be_bytes().to_vec();
-                data.push(u8::from(bound));
-                let _ = self.remote(node, PacketKind::FinalizeClaim, i, data).await;
-            }
+                let lookup = Command {
+                    lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
+                    ..Default::default()
+                };
+                match self.call(i, lookup, false).await {
+                    Ok(_) => true,
+                    Err((status::NOT_FOUND, _)) => false,
+                    Err(_) => continue,
+                }
+            };
+            self.finish_claim(node, id, i, bound).await;
         }
         result
     }

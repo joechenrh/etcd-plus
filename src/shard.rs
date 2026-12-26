@@ -218,6 +218,25 @@ pub struct Command {
     pub placement: Option<ShardPlacement>,
 }
 
+impl TxnRequest {
+    pub(crate) fn attached_leases(&self, response: &TxnResponse, leases: &mut HashSet<i64>) {
+        let ops = if response.succeeded {
+            &self.success
+        } else {
+            &self.failure
+        };
+        for (op, reply) in ops.iter().zip(&response.responses) {
+            if let Some(put) = &op.request_put {
+                if put.lease != 0 && !put.ignore_lease {
+                    leases.insert(put.lease);
+                }
+            } else if let (Some(txn), Some(nested)) = (&op.request_txn, &reply.response_txn) {
+                txn.attached_leases(nested, leases);
+            }
+        }
+    }
+}
+
 impl RequestOp {
     pub fn visit<'a>(&'a self, f: &mut impl FnMut(&'a [u8], &[u8], Option<i64>)) {
         if let Some(r) = &self.request_range {
@@ -2230,6 +2249,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.buckets["1"].leased_keys, 0);
+    }
+
+    #[test]
+    fn attached_leases_follow_nested_txn_responses() {
+        let mut state = Shard::new(0);
+        let absent = Compare {
+            key: b"x".to_vec(),
+            ..Default::default()
+        };
+        let nested = TxnRequest {
+            compare: vec![absent.clone()],
+            success: vec![put(b"y", 2).op.unwrap()],
+            failure: vec![put(b"y", 3).op.unwrap()],
+        };
+        let txn = TxnRequest {
+            compare: vec![absent],
+            success: vec![
+                put(b"x", 1).op.unwrap(),
+                RequestOp {
+                    request_txn: Some(nested),
+                    ..Default::default()
+                },
+            ],
+            failure: vec![put(b"z", 4).op.unwrap()],
+        };
+        let cmd = Command {
+            op: Some(RequestOp {
+                request_txn: Some(txn.clone()),
+                ..Default::default()
+            }),
+            grants: (1..=4)
+                .map(|id| LeaseGrantRequest { id, ttl: 60 })
+                .collect(),
+            ..Default::default()
+        };
+        for expected in [HashSet::from([1, 3]), HashSet::from([4])] {
+            let bytes = state.apply(&cmd, true, &mut vec![]).unwrap();
+            let response = TxnResponse::decode(bytes.as_slice()).unwrap();
+            let mut attached = HashSet::new();
+            txn.attached_leases(&response, &mut attached);
+            assert_eq!(attached, expected);
+        }
     }
 
     #[test]

@@ -229,6 +229,9 @@ impl Watches<'_> {
         if let Some(mut w) = q.create_request {
             if w.watch_id == 0 {
                 self.id += 1;
+                while self.watches.contains_key(&self.id) {
+                    self.id += 1;
+                }
                 w.watch_id = self.id
             }
             let id = w.watch_id;
@@ -386,6 +389,7 @@ async fn dropping_watch_skips_unrelated_shard() {
         .handle(WatchRequest {
             create_request: Some(WatchCreateRequest {
                 key: key.to_vec(),
+                watch_id: 1,
                 ..Default::default()
             }),
             ..Default::default()
@@ -405,6 +409,7 @@ async fn dropping_watch_skips_unrelated_shard() {
         .await
         .unwrap();
     rx.try_recv().unwrap();
+    assert!(watches.watches.contains_key(&2));
     assert_eq!(watches.active_shards(), [0, 1]);
     watches
         .handle(WatchRequest {

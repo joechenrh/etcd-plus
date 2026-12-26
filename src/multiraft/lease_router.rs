@@ -2,12 +2,19 @@ use super::*;
 
 struct Reservation {
     lease: Lease,
-    claim: Option<Claim>,
+    state: ReservationState,
 }
 
-struct Claim {
-    shard: usize,
-    claimed_at: Instant,
+enum ReservationState {
+    Unclaimed,
+    Claiming { shard: usize, claimed_at: Instant },
+    Bound { shard: usize },
+}
+
+impl Reservation {
+    fn claiming(&self, shard: usize) -> bool {
+        matches!(self.state, ReservationState::Claiming { shard: s, .. } if s == shard)
+    }
 }
 
 enum LeaseRoute {
@@ -49,7 +56,7 @@ impl LeaseDirectory {
             id,
             Reservation {
                 lease: Lease::new(ttl),
-                claim: None,
+                state: ReservationState::Unclaimed,
             },
         );
         Ok(LeaseGrantResponse {
@@ -64,43 +71,36 @@ impl LeaseDirectory {
         self.bound.read().unwrap().get(&id).copied()
     }
 
-    pub(super) fn creator(id: i64, local: u64) -> u64 {
-        let node = (id as u64) >> 48;
-        if node == 0 {
-            local
-        } else {
-            node
+    pub(super) fn claim(&self, id: i64, shard: usize) -> Reply {
+        let mut grants = self.grants.lock().unwrap();
+        let grant = grants.get_mut(&id).ok_or_else(missing)?;
+        match &mut grant.state {
+            ReservationState::Unclaimed => {
+                if grant.lease.remaining() == 0 {
+                    return Err(missing());
+                }
+                grant.state = ReservationState::Claiming {
+                    shard,
+                    claimed_at: Instant::now(),
+                };
+            }
+            ReservationState::Claiming {
+                shard: s,
+                claimed_at,
+            } if *s == shard => {
+                *claimed_at = Instant::now();
+            }
+            ReservationState::Bound { shard: s } if *s == shard => {}
+            _ => return Err(missing()),
         }
+        Ok(LeaseGrantRequest {
+            id,
+            ttl: grant.lease.ttl,
+        }
+        .encode_to_vec())
     }
 
-    pub(super) fn claim(&self, id: i64, i: usize) -> Reply {
-        let mut g = self.grants.lock().unwrap();
-        let grant = g.get_mut(&id).ok_or_else(missing)?;
-        let l = &grant.lease;
-        if let Some(existing) = &mut grant.claim {
-            if existing.shard != i {
-                return Err(missing());
-            }
-            existing.claimed_at = Instant::now();
-        } else {
-            if l.remaining() == 0 {
-                return Err(missing());
-            }
-            grant.claim = Some(Claim {
-                shard: i,
-                claimed_at: Instant::now(),
-            });
-        }
-        Ok(LeaseGrantRequest { id, ttl: l.ttl }.encode_to_vec())
-    }
-
-    fn route(
-        &self,
-        id: i64,
-        c: &Command,
-        local: bool,
-        is_local: impl Fn(usize) -> bool,
-    ) -> Result<LeaseRoute, Error> {
+    fn route(&self, id: i64, c: &Command, local: bool) -> Result<LeaseRoute, Error> {
         let mut grants = self.grants.lock().unwrap();
         if let Some(i) = self.locate(id) {
             return Ok(LeaseRoute::Shard(i));
@@ -112,12 +112,10 @@ impl LeaseDirectory {
                 Ok(LeaseRoute::Remote)
             };
         };
-        if let Some(claim) = grant
-            .claim
-            .as_ref()
-            .filter(|claim| !c.renew || !is_local(claim.shard))
-        {
-            return Ok(LeaseRoute::Shard(claim.shard));
+        match grant.state {
+            ReservationState::Bound { shard } => return Ok(LeaseRoute::Shard(shard)),
+            ReservationState::Claiming { .. } if !c.renew => return Err(unavailable()),
+            ReservationState::Claiming { .. } | ReservationState::Unclaimed => {}
         }
         let lease = &grant.lease;
         if lease.remaining() == 0 {
@@ -151,7 +149,8 @@ impl LeaseDirectory {
             .unwrap()
             .iter()
             .filter_map(|(&id, grant)| {
-                (grant.claim.is_none() && grant.lease.remaining() > 0).then_some(LeaseStatus { id })
+                (matches!(grant.state, ReservationState::Unclaimed) && grant.lease.remaining() > 0)
+                    .then_some(LeaseStatus { id })
             })
             .chain(
                 self.bound
@@ -167,29 +166,49 @@ impl LeaseDirectory {
         }
     }
 
-    pub(super) fn clear_claims(&self, shard: usize) {
-        for grant in self.grants.lock().unwrap().values_mut() {
-            if grant.claim.as_ref().is_some_and(|c| c.shard == shard) {
-                grant.claim = None;
+    fn finalize_claim(&self, id: i64, shard: usize, bound: bool, is_local: bool) {
+        let mut grants = self.grants.lock().unwrap();
+        if let Some(grant) = grants.get_mut(&id).filter(|g| g.claiming(shard)) {
+            if !bound {
+                grant.state = ReservationState::Unclaimed;
+            } else if is_local {
+                grant.state = ReservationState::Bound { shard };
+            } else {
+                grants.remove(&id);
             }
         }
     }
 
-    pub(super) fn expire_claims(&self, is_local: impl Fn(usize) -> bool) {
+    pub(super) fn clear_claims(&self, shard: usize) {
         self.grants.lock().unwrap().retain(|_, grant| {
-            if let Some(c) = grant
-                .claim
-                .as_ref()
-                .filter(|c| c.claimed_at.elapsed() >= FORWARD_TIMEOUT)
-            {
-                // A sparse creator never applies a remote shard's successful binding.
-                if !is_local(c.shard) {
-                    return false;
+            match grant.state {
+                ReservationState::Claiming { shard: s, .. } if s == shard => {
+                    grant.state = ReservationState::Unclaimed;
                 }
-                grant.claim = None;
+                ReservationState::Bound { shard: s } if s == shard => return false,
+                _ => {}
             }
-            grant.lease.remaining() > 0
-        })
+            true
+        });
+    }
+
+    pub(super) fn expire_claims(&self, is_local: impl Fn(usize) -> bool) {
+        self.grants
+            .lock()
+            .unwrap()
+            .retain(|_, grant| match grant.state {
+                ReservationState::Bound { .. } => true,
+                ReservationState::Claiming { shard, claimed_at } => {
+                    if claimed_at.elapsed() >= FORWARD_TIMEOUT {
+                        if !is_local(shard) {
+                            return false;
+                        }
+                        grant.state = ReservationState::Unclaimed;
+                    }
+                    true
+                }
+                ReservationState::Unclaimed => grant.lease.remaining() > 0,
+            });
     }
 
     pub(super) fn bind_on_apply(&self, shard: usize, state: &Shard, c: &Command) {
@@ -200,8 +219,9 @@ impl LeaseDirectory {
                 if state.leases.contains_key(&grant.id) {
                     bound.insert(grant.id, shard);
                     g.remove(&grant.id);
-                } else if let Some(reservation) = g.get_mut(&grant.id) {
-                    reservation.claim = None
+                } else if let Some(reservation) = g.get_mut(&grant.id).filter(|r| r.claiming(shard))
+                {
+                    reservation.state = ReservationState::Unclaimed
                 }
             }
             for id in &c.revoke {
@@ -236,40 +256,56 @@ impl LeaseDirectory {
 }
 
 impl Engine {
-    pub(super) async fn claim_lease(&self, id: i64, shard: usize) -> (u64, Reply) {
-        let creator = LeaseDirectory::creator(id, self.cfg.id);
-        let claim = |node| self.remote(node, PacketKind::Claim, shard, id.to_be_bytes().to_vec());
-        if creator != self.cfg.id {
-            return (creator, claim(creator).await);
+    async fn probe_lease(
+        &self,
+        id: i64,
+        kind: PacketKind,
+        shard: usize,
+        data: Vec<u8>,
+    ) -> Result<(u64, Vec<u8>), Error> {
+        // Explicit IDs can have any prefix, so the creator is only a hint.
+        let creator = (id as u64) >> 48;
+        let mut peers: Vec<_> = self.peers.read().unwrap().keys().copied().collect();
+        if let Some(index) = peers.iter().position(|&peer| peer == creator) {
+            peers.swap(0, index);
         }
-        let mut result = self.leases.claim(id, shard);
-        if (id as u64) >> 48 == 0 && matches!(result, Err((status::NOT_FOUND, _))) {
-            let peers: Vec<_> = self.peers.read().unwrap().keys().copied().collect();
-            for peer in peers {
-                match claim(peer).await {
-                    Ok(data) => return (peer, Ok(data)),
-                    Err((status::NOT_FOUND, _)) => continue,
-                    Err(err) => result = Err(err),
+        let mut err = None;
+        for peer in peers {
+            match self.remote(peer, kind, shard, data.clone()).await {
+                Ok(bytes) => return Ok((peer, bytes)),
+                Err((status::NOT_FOUND, _)) => continue,
+                Err(e) => {
+                    err.get_or_insert(e);
                 }
             }
         }
-        (creator, result)
+        Err(err.unwrap_or_else(missing))
+    }
+
+    pub(super) async fn claim_lease(&self, id: i64, shard: usize) -> Result<(u64, Vec<u8>), Error> {
+        match self.leases.claim(id, shard) {
+            Err((status::NOT_FOUND, _)) => {
+                self.probe_lease(id, PacketKind::Claim, shard, id.to_be_bytes().to_vec())
+                    .await
+            }
+            result => result.map(|data| (self.cfg.id, data)),
+        }
     }
 
     pub(super) fn finalize_claim(&self, id: i64, shard: usize, bound: bool) {
-        if bound && self.is_local_shard(shard) {
-            return;
-        }
-        let mut grants = self.leases.grants.lock().unwrap();
-        if let Some(grant) = grants
-            .get_mut(&id)
-            .filter(|g| g.claim.as_ref().is_some_and(|c| c.shard == shard))
-        {
-            if bound {
-                grants.remove(&id);
-            } else {
-                grant.claim = None;
-            }
+        self.leases
+            .finalize_claim(id, shard, bound, self.is_local_shard(shard));
+    }
+
+    pub(super) async fn finish_claim(&self, node: u64, id: i64, shard: usize, bound: bool) {
+        if node == self.cfg.id {
+            self.finalize_claim(id, shard, bound);
+        } else {
+            let mut data = id.to_be_bytes().to_vec();
+            data.push(u8::from(bound));
+            let _ = self
+                .remote(node, PacketKind::FinalizeClaim, shard, data)
+                .await;
         }
     }
 
@@ -301,39 +337,14 @@ impl Engine {
 
     pub async fn lease(&self, c: Command, local: bool) -> Reply {
         let id = c.lookup.as_ref().map_or_else(|| c.revoke[0], |q| q.id);
-        let shard = match self
-            .leases
-            .route(id, &c, local, |i| self.is_local_shard(i))?
-        {
+        let shard = match self.leases.route(id, &c, local)? {
             LeaseRoute::Shard(i) => i,
             LeaseRoute::Reply(data) => return Ok(data),
             LeaseRoute::Remote => {
-                let node = LeaseDirectory::creator(id, self.cfg.id);
-                // A remote binding can outlive the creator's reservation or a restart.
-                let mut peers = vec![];
-                if node != self.cfg.id {
-                    peers.push(node);
-                }
-                if self.cfg.replication_factor > 0 || (id as u64) >> 48 == 0 {
-                    peers.extend(
-                        self.peers
-                            .read()
-                            .unwrap()
-                            .keys()
-                            .copied()
-                            .filter(|&p| p != node),
-                    );
-                }
-                for peer in peers {
-                    match self
-                        .remote(peer, PacketKind::Lease, 0, c.encode_to_vec())
-                        .await
-                    {
-                        Err((status::NOT_FOUND, _)) => continue,
-                        result => return result,
-                    }
-                }
-                return Err(missing());
+                return self
+                    .probe_lease(id, PacketKind::Lease, 0, c.encode_to_vec())
+                    .await
+                    .map(|(_, bytes)| bytes);
             }
         };
         let revoke = c.lookup.is_none();
@@ -350,6 +361,15 @@ mod tests {
     use super::super::tests::{keep_alive, node_config, single_node, start_cluster};
     use super::*;
 
+    fn age_claim(leases: &LeaseDirectory, id: i64) {
+        let mut grants = leases.grants.lock().unwrap();
+        let ReservationState::Claiming { claimed_at, .. } = &mut grants.get_mut(&id).unwrap().state
+        else {
+            panic!("expected outstanding claim");
+        };
+        *claimed_at -= FORWARD_TIMEOUT;
+    }
+
     #[test]
     fn claim_retries_refresh_only_the_same_shard() {
         let leases = LeaseDirectory::new(HashMap::new());
@@ -360,11 +380,7 @@ mod tests {
         );
         let grant = LeaseGrantRequest { id: 7, ttl: 60 };
         leases.grant(7, grant.clone()).unwrap();
-        let age_claim = || {
-            let mut grants = leases.grants.lock().unwrap();
-            let claim = grants.get_mut(&7).unwrap().claim.as_mut().unwrap();
-            claim.claimed_at -= FORWARD_TIMEOUT;
-        };
+        let age_claim = || age_claim(&leases, 7);
         std::thread::scope(|scope| {
             let other = scope.spawn(|| leases.claim(7, 3));
             assert_eq!(leases.claim(7, 3).unwrap(), grant.encode_to_vec());
@@ -393,19 +409,41 @@ mod tests {
         let grant = LeaseGrantRequest { id: 7, ttl: 60 };
         e.grant(grant.clone()).unwrap();
         e.leases.claim(7, 0).unwrap();
+        age_claim(&e.leases, 7);
         e.finalize_claim(7, 0, true);
+        e.leases.expire_claims(|_| true);
+        let earlier = Command {
+            op: Some(RequestOp {
+                request_txn: Some(TxnRequest {
+                    failure: vec![leased_put()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            grants: vec![grant.clone()],
+            ..Default::default()
+        };
+        let mut state = e.states[0].write().unwrap();
+        state.apply(&earlier, false, &mut vec![]).unwrap();
+        e.leases.bind_on_apply(0, &state, &earlier);
+        assert_eq!(e.leases.claim(7, 1), Err(missing()));
+        for command in [keep_alive(7), revoke()] {
+            assert!(matches!(
+                e.leases.route(7, &command, true),
+                Ok(LeaseRoute::Shard(0))
+            ));
+        }
         let lookup = Command {
             lookup: Some(LeaseTimeToLiveRequest { id: 7, keys: false }),
             ..Default::default()
         };
-        let route = || e.leases.route(7, &lookup, true, |i| e.is_local_shard(i));
+        let route = || e.leases.route(7, &lookup, true);
         assert!(matches!(route(), Ok(LeaseRoute::Shard(0))));
         let cmd = Command {
             op: Some(leased_put()),
             grants: vec![grant],
             ..Default::default()
         };
-        let mut state = e.states[0].write().unwrap();
         state.apply(&cmd, false, &mut vec![]).unwrap();
         e.leases.bind_on_apply(0, &state, &cmd);
         assert_eq!(e.leases.locate(7), Some(0));
@@ -444,11 +482,23 @@ mod tests {
             e.execute(leased_put()).await.unwrap_err().0,
             status::RESOURCE_EXHAUSTED
         );
-        assert!(e.leases.grants.lock().unwrap()[&7].claim.is_none());
+        assert!(matches!(
+            e.leases.grants.lock().unwrap()[&7].state,
+            ReservationState::Unclaimed
+        ));
         e.quotas[0].lock().unwrap().clear();
         e.leases.claim(7, 0).unwrap();
-        assert_eq!(e.lease(revoke(), false).await, Err(missing()));
-        assert!(e.leases.grants.lock().unwrap()[&7].claim.is_some());
+        let mut lookup = keep_alive(7);
+        let bytes = e.lease(lookup.clone(), false).await.unwrap();
+        assert_eq!(
+            LeaseTimeToLiveResponse::decode(bytes.as_slice())
+                .unwrap()
+                .ttl,
+            60
+        );
+        lookup.renew = false;
+        assert_eq!(e.lease(lookup, false).await, Err(unavailable()));
+        assert_eq!(e.lease(revoke(), false).await, Err(unavailable()));
         e.execute(leased_put()).await.unwrap();
         e.lease(revoke(), false).await.unwrap();
     }
@@ -456,7 +506,8 @@ mod tests {
     #[tokio::test]
     async fn explicit_lease_across_full_mesh_nodes() {
         let dir = tempfile::tempdir().unwrap();
-        let nodes = start_cluster(dir.path(), &mut Default::default(), 1, 2, 0).await;
+        let mut peers = std::collections::BTreeMap::from([(3, "127.0.0.1:0".into())]);
+        let nodes = start_cluster(dir.path(), &mut peers, 1, 2, 0).await;
         timeout(Duration::from_secs(10), async {
             while nodes.iter().any(|e| e.leaders[0].load(Acquire) == 0) {
                 sleep(TICK).await;
@@ -464,28 +515,38 @@ mod tests {
         })
         .await
         .unwrap();
-        nodes[0]
-            .grant(LeaseGrantRequest { id: 7, ttl: 60 })
-            .unwrap();
         let client = &nodes[1];
-        let lookup = Command {
-            lookup: Some(LeaseTimeToLiveRequest { id: 7, keys: true }),
-            ..Default::default()
-        };
-        client.lease(lookup.clone(), false).await.unwrap();
-        client.execute(leased_put()).await.unwrap();
-        let bytes = client.lease(lookup, false).await.unwrap();
-        let ttl = LeaseTimeToLiveResponse::decode(bytes.as_slice()).unwrap();
-        assert_eq!(ttl.keys, [b"/keyspaces/tidb/1/key".to_vec()]);
-        client.lease(revoke(), false).await.unwrap();
-        assert_eq!(client.call(0, revoke(), false).await, Err(missing()));
+        assert!(!*client.peers.read().unwrap()[&3].connected.borrow());
+        for id in [7, (3 << 48) | 7, i64::MAX] {
+            nodes[0].grant(LeaseGrantRequest { id, ttl: 60 }).unwrap();
+            let lookup = Command {
+                lookup: Some(LeaseTimeToLiveRequest { id, keys: true }),
+                ..Default::default()
+            };
+            client.lease(lookup.clone(), false).await.unwrap();
+            let mut put = leased_put();
+            put.request_put.as_mut().unwrap().lease = id;
+            client.execute(put).await.unwrap();
+            let bytes = client.lease(lookup, false).await.unwrap();
+            let ttl = LeaseTimeToLiveResponse::decode(bytes.as_slice()).unwrap();
+            assert_eq!(ttl.keys, [b"/keyspaces/tidb/1/key".to_vec()]);
+            let revoke = Command {
+                revoke: vec![id],
+                ..Default::default()
+            };
+            client.lease(revoke.clone(), false).await.unwrap();
+            assert_eq!(client.call(0, revoke, false).await, Err(missing()));
+        }
     }
 
     #[tokio::test]
     async fn unavailable_lease_creator_stops_before_proposal() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:0".into());
         let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        e.refresh_peers();
+        e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap();
         let (_, inputs) = workers.pop().unwrap();
         let op = RequestOp {
             request_put: Some(PutRequest {
@@ -495,7 +556,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(e.execute(op).await, Err(unavailable()));
+        let txn = RequestOp {
+            request_txn: Some(TxnRequest {
+                success: vec![leased_put(), op],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(e.execute(txn).await, Err(unavailable()));
+        assert_eq!(e.leases.local_leases().leases, [LeaseStatus { id: 7 }]);
         assert!(inputs.is_empty());
     }
 
@@ -566,16 +635,7 @@ mod tests {
             let id = e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap().id;
             e.leases.claim(id, 0).unwrap();
             assert_eq!(e.leases.claim(id, 1), Err(missing()));
-            e.leases
-                .grants
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .unwrap()
-                .claim
-                .as_mut()
-                .unwrap()
-                .claimed_at -= FORWARD_TIMEOUT;
+            age_claim(&e.leases, id);
             timeout(Duration::from_secs(1), async {
                 while e.leases.local_leases().leases.is_empty() {
                     sleep(Duration::from_millis(10)).await

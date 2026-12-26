@@ -93,10 +93,20 @@ impl Engine {
 
     pub async fn change_member(&self, change: MemberChange) -> Result<u64, Error> {
         let guard = self.changes.lock().await;
-        if let MemberChange::Remove(id) = change {
-            if self.cfg.replication_factor > 0 {
-                for i in 1..self.states.len() {
-                    if self.shard_voters(i).contains(&id) {
+        let removing = matches!(change, MemberChange::Remove(_));
+        let (id, intent, topology) = {
+            let state = self.states[0].read().unwrap();
+            let memberships = self.memberships.read().unwrap();
+            if self.cfg.replication_factor > 0 && self.cfg.shards > 1 {
+                let topology = state.topology.as_ref().ok_or_else(unavailable)?;
+                if let MemberChange::Remove(id) = change {
+                    if let Some(placement) = topology
+                        .shards
+                        .iter()
+                        .skip(1)
+                        .find(|p| p.voters.contains(&id))
+                    {
+                        let i = placement.shard;
                         return Err((
                             status::FAILED_PRECONDITION,
                             format!("member {id} still hosts data shard {i}; rebalance first"),
@@ -104,11 +114,6 @@ impl Engine {
                     }
                 }
             }
-        }
-        let removing = matches!(change, MemberChange::Remove(_));
-        let (id, intent, topology) = {
-            let state = self.states[0].read().unwrap();
-            let memberships = self.memberships.read().unwrap();
             let first = &memberships[0];
             if first.members.is_empty() {
                 return Err(unavailable());
@@ -432,6 +437,21 @@ mod tests {
         cfg.shards = 3;
         cfg.replication_factor = 1;
         let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        assert_eq!(
+            e.change_member(MemberChange::Remove(2)).await,
+            Err(unavailable())
+        );
+        e.states[0].write().unwrap().topology = Some(Topology {
+            version: 1,
+            shards: e
+                .memberships
+                .read()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, m)| m.placement(i))
+                .collect(),
+        });
         assert_eq!(
             e.change_member(MemberChange::Remove(2)).await,
             Err((

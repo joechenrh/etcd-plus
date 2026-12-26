@@ -223,7 +223,7 @@ async fn writer(
             p = rpc_rx.recv() => p,
             _ = sleep(Duration::from_secs(3)) => {
                 s.write_all(&0u32.to_be_bytes()).await?;
-        s.flush().await?;
+                s.flush().await?;
                 continue;
             }
         }) else {
