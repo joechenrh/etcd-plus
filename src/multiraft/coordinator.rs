@@ -75,6 +75,18 @@ impl Engine {
 
     pub async fn change_member(&self, change: MemberChange) -> Result<u64, Error> {
         let guard = self.changes.lock().await;
+        if let MemberChange::Remove(id) = change {
+            if self.cfg.replication_factor > 0 {
+                for i in 1..self.states.len() {
+                    if self.shard_voters(i).contains(&id) {
+                        return Err((
+                            status::FAILED_PRECONDITION,
+                            format!("member {id} still hosts data shard {i}; rebalance first"),
+                        ));
+                    }
+                }
+            }
+        }
         let (id, intent) = {
             let state = self.states[0].read().unwrap();
             let memberships = self.memberships.read().unwrap();
@@ -380,6 +392,23 @@ impl Engine {
 mod tests {
     use super::super::tests::{keep_alive, node_config, start_cluster};
     use super::*;
+    #[tokio::test]
+    async fn sparse_removal_requires_rebalancing_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        cfg.shards = 3;
+        cfg.replication_factor = 1;
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        assert_eq!(
+            e.change_member(MemberChange::Remove(2)).await,
+            Err((
+                status::FAILED_PRECONDITION,
+                "member 2 still hosts data shard 2; rebalance first".into()
+            ))
+        );
+    }
+
     #[tokio::test]
     async fn membership_waits_for_commit_hard_state() {
         check_membership_commit(false).await;

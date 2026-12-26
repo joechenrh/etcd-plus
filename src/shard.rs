@@ -45,6 +45,7 @@ pub mod status {
     pub const NOT_FOUND: u8 = 5;
     pub const ALREADY_EXISTS: u8 = 6;
     pub const RESOURCE_EXHAUSTED: u8 = 8;
+    pub const FAILED_PRECONDITION: u8 = 9;
     pub const OUT_OF_RANGE: u8 = 11;
     pub const UNIMPLEMENTED: u8 = 12;
     pub const UNAVAILABLE: u8 = 14;
@@ -253,6 +254,15 @@ pub struct Image {
     pub membership: Option<Membership>,
     #[prost(map = "string,bytes", tag = "8")]
     internal: HashMap<String, Vec<u8>>,
+}
+
+impl Image {
+    pub(crate) fn topology(&self) -> Result<Option<Topology>, prost::DecodeError> {
+        self.internal
+            .get(TOPOLOGY_KEY)
+            .map(|data| Topology::decode(data.as_slice()))
+            .transpose()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1477,10 +1487,7 @@ impl Shard {
 
     pub fn restore(&mut self, img: Image) -> u64 {
         let (mut s, dropped_cold) = self.replacement();
-        s.topology = img
-            .internal
-            .get(TOPOLOGY_KEY)
-            .map(|data| Topology::decode(data.as_slice()).unwrap());
+        s.topology = img.topology().unwrap();
         s.intent = img
             .internal
             .get(INTENT_KEY)

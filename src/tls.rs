@@ -362,3 +362,32 @@ fn partial_rotation_keeps_the_epoch_only_with_unchanged_trust_roots() {
     fs::write(&key, leaf.key_pair.serialize_pem()).unwrap();
     assert!(!Arc::ptr_eq(&first, &recheck().unwrap().server));
 }
+
+#[tokio::test]
+async fn stats_ca_requires_a_client_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem").to_str().unwrap().to_owned();
+    let key = dir.path().join("key.pem").to_str().unwrap().to_owned();
+    let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(&cert, leaf.cert.pem()).unwrap();
+    std::fs::write(&key, leaf.key_pair.serialize_pem()).unwrap();
+    let tls = Tls::new("stats", cert.clone(), key, cert).unwrap();
+    let server = TlsAcceptor::from(tls.reload.unwrap().current().unwrap().server);
+    let mut roots = RootCertStore::empty();
+    roots.add(leaf.cert.der().clone()).unwrap();
+    let client = TlsConnector::from(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let (a, b) = tokio::io::duplex(16384);
+    let (accepted, _) = tokio::join!(
+        server.accept(a),
+        client.connect("localhost".try_into().unwrap(), b)
+    );
+    let err = accepted.unwrap_err();
+    assert_eq!(
+        err.get_ref().unwrap().downcast_ref::<rustls::Error>(),
+        Some(&rustls::Error::NoCertificatesPresented)
+    );
+}

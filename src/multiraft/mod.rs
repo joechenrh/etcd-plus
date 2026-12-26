@@ -543,23 +543,40 @@ impl Engine {
         }
         let s3 = cfg.s3.as_ref().unwrap();
         let mut restored = Vec::new();
+        let mut topology: Option<Topology> = None;
         for i in 0..cfg.shards {
-            // Shard zero is the control group and includes every peer.
-            if i > 0
-                && cfg.replication_factor > 0
-                && !Self::initial_members(initial, i, cfg.replication_factor)
-                    .iter()
-                    .any(|p| p.id == cfg.id)
-            {
-                continue;
+            // The control checkpoint is fetched first and defines placement after rebalances.
+            if i > 0 {
+                let assigned = match &topology {
+                    Some(t) => t
+                        .shards
+                        .get(i)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("missing placement for shard {i}"),
+                            )
+                        })?
+                        .voters
+                        .contains(&cfg.id),
+                    None => Self::initial_members(initial, i, cfg.replication_factor)
+                        .iter()
+                        .any(|p| p.id == cfg.id),
+                };
+                if !assigned {
+                    continue;
+                }
             }
             let key = checkpoint_key(i);
             if let Some(bytes) = s3.get_object(&key).await? {
-                if Record::decode(bytes.as_slice())?.snap.is_none() {
-                    return Err(io::Error::new(
+                let snap = Record::decode(bytes.as_slice())?.snap.ok_or_else(|| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("missing snapshot in {key}"),
-                    ));
+                    )
+                })?;
+                if i == 0 {
+                    topology = Image::decode(snap.data.as_slice())?.topology()?;
                 }
                 restored.push((i, bytes));
             }
@@ -2330,6 +2347,71 @@ pub(crate) mod tests {
             session_token: None,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn restore_follows_rebalanced_control_checkpoint() {
+        let (endpoint, store) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.s3 = Some(s3.clone());
+        cfg.shards = 3;
+        cfg.replication_factor = 1;
+        let initial = Membership {
+            max_id: 2,
+            members: (1..=2)
+                .map(|id| PeerInfo {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        // Initially node 1 hosts shard 1. Swap both data shards.
+        let topology = Topology {
+            version: 2,
+            shards: vec![
+                initial.placement(0),
+                ShardPlacement {
+                    shard: 1,
+                    voters: vec![2],
+                },
+                ShardPlacement {
+                    shard: 2,
+                    voters: vec![1],
+                },
+            ],
+        };
+        for i in 0..cfg.shards {
+            let mut state = Shard::new(cfg.retain);
+            if i == 0 {
+                state.topology = Some(topology.clone());
+            }
+            let image = state
+                .capture()
+                .raft_image(initial.clone(), |_| unreachable!())
+                .unwrap();
+            let record = Record {
+                seq: 1,
+                snap: Some(Snapshot {
+                    data: image.encode_to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s3.put_object(&checkpoint_key(i), &record.encode_to_vec())
+                .await
+                .unwrap();
+        }
+        let snapshots = dir.path().join("snap");
+        fs::create_dir(&snapshots).unwrap();
+        Engine::restore_checkpoints(&cfg, &snapshots, &initial)
+            .await
+            .unwrap();
+        assert_eq!(store.gets.load(Ordering::SeqCst), 2);
+        assert!(snapshots.join("0.snap").exists());
+        assert!(!snapshots.join("1.snap").exists());
+        assert!(snapshots.join("2.snap").exists());
     }
 
     #[tokio::test]

@@ -94,11 +94,7 @@ pub fn run_server() {
             prefix,
             flag(&format!("{prefix}-tls-cert"), ""),
             flag(&format!("{prefix}-tls-key"), ""),
-            if prefix == "stats" {
-                String::new()
-            } else {
-                flag(&format!("{prefix}-tls-ca"), "")
-            },
+            flag(&format!("{prefix}-tls-ca"), ""),
         )
         .unwrap_or_else(|err| panic!("invalid {prefix} TLS configuration: {err}"))
     };

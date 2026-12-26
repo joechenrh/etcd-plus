@@ -127,9 +127,11 @@ async fn serve(socket: TcpStream, stats: Arc<Store>) {
                     (body, vec![])
                 };
                 let previous = stats.objects.lock().unwrap().insert(path.into(), object);
-                if path != "/bucket/checkpoints/shard-0/latest.snap"
-                    && !path.starts_with("/bucket/test%20prefix/")
-                {
+                let checkpoint = path
+                    .strip_prefix("/bucket/checkpoints/shard-")
+                    .and_then(|s| s.strip_suffix("/latest.snap"))
+                    .is_some_and(|id| id.parse::<usize>().is_ok());
+                if !checkpoint && !path.starts_with("/bucket/test%20prefix/") {
                     assert!(
                         path.starts_with("/bucket/cold/node-1/shard-0/pack-")
                             && path.ends_with(".bin")

@@ -163,8 +163,12 @@ async fn connection(
     mut accepted: mpsc::Receiver<Socket>,
     status: watch::Sender<bool>,
 ) {
+    let inbound = id < e.cfg.id;
+    let mut replacement = None;
     loop {
-        let stream = if id < e.cfg.id {
+        let stream = if let Some(next) = replacement.take() {
+            next
+        } else if inbound {
             let Some(s) = accepted.recv().await else {
                 return;
             };
@@ -173,6 +177,7 @@ async fn connection(
             match timeout(Duration::from_secs(2), e.cfg.peer_tls.connect(&addr)).await {
                 Ok(Ok(mut s)) => {
                     if s.write_u64(e.cfg.id).await.is_err() {
+                        sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                     s
@@ -185,15 +190,20 @@ async fn connection(
                 }
             }
         };
+        let started = Instant::now();
         let (r, w) = tokio::io::split(stream);
         status.send_replace(true);
         tokio::select! {
             _ = reader(e.clone(), id, r) => {},
-            _ = writer(w, &mut raft_rx, &mut rpc_rx) => {}
+            _ = writer(w, &mut raft_rx, &mut rpc_rx) => {},
+            Some(next) = accepted.recv(), if inbound => replacement = Some(next),
         }
         status.send_replace(false);
         while raft_rx.try_recv().is_ok() {}
         while rpc_rx.try_recv().is_ok() {}
+        if !inbound && started.elapsed() < Duration::from_millis(200) {
+            sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
@@ -231,7 +241,7 @@ async fn writer(
 async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io::Result<()> {
     let mut s = tokio::io::BufReader::with_capacity(64 << 10, s);
     loop {
-        let n = s.read_u32().await? as usize;
+        let n = timeout(Duration::from_secs(10), s.read_u32()).await?? as usize;
         if !(13..=128 << 20).contains(&n) {
             return Ok(());
         }
@@ -324,6 +334,42 @@ mod tests {
             assert_eq!(PacketKind::try_from(byte), Ok(kind));
         }
         assert!(PacketKind::try_from(7).is_err());
+    }
+
+    #[tokio::test]
+    async fn restarted_peer_preempts_stalled_inbound_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.id = 2;
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        e.refresh_peers();
+        let (inbound, mut connected, tx) = {
+            let peers = e.peers.read().unwrap();
+            let peer = &peers[&1];
+            (
+                peer.inbound.clone(),
+                peer.connected.clone(),
+                peer.raft_tx.clone(),
+            )
+        };
+        timeout(Duration::from_secs(2), async {
+            let (mut old, first) = tokio::io::duplex(128);
+            inbound.send(Box::new(first)).await.unwrap();
+            connected.wait_for(|ready| *ready).await.unwrap();
+            let (mut new, second) = tokio::io::duplex(128);
+            inbound.send(Box::new(second)).await.unwrap();
+            assert_eq!(old.read(&mut [0]).await.unwrap(), 0);
+            connected.wait_for(|ready| *ready).await.unwrap();
+            let msg = packet(1, PacketKind::Raft, 0, &[]);
+            let expected = msg.data.clone();
+            tx.send(msg).await.unwrap();
+            let mut received = vec![0; expected.len()];
+            new.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

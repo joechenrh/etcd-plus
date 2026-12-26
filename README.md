@@ -6,7 +6,7 @@
 
 - **High connection & tenant density:** At 12,000 TCP connections (4,000 dedicated clients), `etcd-plus` uses **83% less peak RSS** (421 MiB vs 2,412 MiB, **5.7× density**) and **51% less server CPU** (260 vs 531 µs/op) than etcd v3.5.10.
 - **Multi-keyspace isolation & horizontal scale:** Hosts 10,000+ concurrent keyspaces across independent Raft shards with per-keyspace in-flight write quotas; scales beyond 3 nodes via `--replication-factor`, Shard 0 topology routing, and online replica migration (`/admin/rebalance`).
-- **S3-backed cold tiering & checkpoints:** Optionally packs idle keyspaces to S3/MinIO (`--cold-idle-sec`) leaving ~48-byte memory stubs with single-flight `Range GET` rehydration, plus async S3 shard checkpoints and clean-node `--s3-restore`.
+- **S3-backed cold tiering & checkpoints:** Optionally packs idle keyspaces to S3/MinIO (`--cold-idle-sec`) leaving ~48-byte memory stubs with single-flight `Range GET` rehydration, plus async S3 shard checkpoints and full-cluster `--s3-restore`.
 - **etcd v3 compatibility:** Passes **113/113 differential checks** against embedded etcd v3.5.10 through both leader and follower endpoints (transparent forwarding).
 - **Production ops built in:** Client TLS & peer mTLS with certificate hot-reload, Prometheus `/metrics`, dynamic `MemberAdd`/`MemberRemove`/`--join` with shard-0 auto-reconciliation, and S3/MinIO backup & clean-cluster restore (`metabackup`).
 
@@ -58,7 +58,7 @@ Every node runs the same single-process Rust binary (`etcd-plus`). Clients can c
 3. **0-RTT leader lease reads & serializable follower reads:** Leaders with fresh quorum confirmation serve linearizable reads directly from `RwLock`-guarded two-level keyspace MVCC buckets without a network `ReadIndex`; `RangeRequest.serializable` reads execute locally on followers.
 4. **Lazy lease binding & zero-WAL leader renewals:** Unattached leases live in memory with zero WAL writes; the first attaching `Put`/`Txn` binds the lease to its keyspace shard. Bound `LeaseKeepAlive` renewals run on the shard leader with zero Raft/WAL writes, serialized against leader-driven expiration via an atomic `expiring` fence.
 5. **Bounded zero-clone watch fan-out:** Committed events are shared via `Arc<Event>` and dispatched after releasing the shard write lock into bounded per-stream queues (`1,024` responses; slow consumers are closed with `ResourceExhausted`).
-6. **S3 cold tiering & async checkpoints (`object_store`):** Idle keyspaces without active leases are packed into immutable S3 objects and replaced by ~48-byte `ColdStub`s, rehydrated on demand via single-flight `Range GET` bounded by `--cold-max-rehydrate` with CRC32 checks; background GC deletes dead packs and compacts packs below 25% live bytes. Shard leaders asynchronously upload shared S3 checkpoints (`checkpoints/shard-{shard}/latest.snap`) for clean-node `--s3-restore`.
+6. **S3 cold tiering & async checkpoints (`object_store`):** Idle keyspaces without active leases are packed into immutable S3 objects and replaced by ~48-byte `ColdStub`s, rehydrated on demand via single-flight `Range GET` bounded by `--cold-max-rehydrate` with CRC32 checks; background GC deletes dead packs and compacts packs below 25% live bytes. Shard leaders asynchronously upload shared S3 checkpoints (`checkpoints/shard-{shard}/latest.snap`) for full-cluster `--s3-restore`.
 7. **Horizontal scaling & online shard rebalance:** Setting `--replication-factor` (e.g. `3` on a 6-node cluster) hosts only assigned data shards per node, persists the placement table on Shard 0 (`/admin/topology`), transparently forwards non-local shard requests across nodes, and supports online replica migration (`POST /admin/rebalance`) via `AddVoter -> catch-up -> RemoveVoter`.
 
 ---
@@ -133,7 +133,9 @@ These flags enable cold tiering (with bounded rehydration and automatic pack GC/
 --s3-endpoint http://127.0.0.1:29000 --s3-bucket etcd-plus --s3-prefix prod \
 --cold-idle-sec 300 --cold-max-rehydrate 16 --checkpoint-interval 5000
 ```
-To bootstrap a replacement or clean-disk node directly from the shared S3 shard checkpoints, add `--s3-restore`.
+Use `--s3-restore` only for **full-cluster cold disaster recovery** with clean data directories. Shard 0’s checkpoint determines which data shards each member restores when it contains a topology.
+
+For a single disk replacement on a live cluster, rebalance data shards off the old member in sparse clusters, then use `MemberRemove` and `MemberAdd`. Start the replacement with its new member ID and `--join` to preserve Raft quorum durability.
 
 ### Scale Beyond 3 Nodes & Rebalance Shards Online
 Set `--replication-factor` (e.g. `3` on a 6-node cluster) so each node hosts Shard 0 plus only its assigned data shards while transparently forwarding non-local shard requests:
@@ -146,13 +148,15 @@ curl -fsS http://127.0.0.1:23901/admin/topology
 curl -fsS -X POST "http://127.0.0.1:23901/admin/rebalance?shard=1&from=1&to=4"
 ```
 
-### Enable Client TLS & Peer mTLS
+### Enable Client, Peer, and Admin TLS
 Add the following flags on every member (certificate/key files hot-reload automatically on mtime change; keep `--stats-addr` on a private network):
 ```bash
 --client-tls-cert server.pem --client-tls-key server.key --client-tls-ca ca.pem \
 --peer-tls-cert peer.pem --peer-tls-key peer.key --peer-tls-ca ca.pem \
---stats-tls-cert server.pem --stats-tls-key server.key
+--stats-tls-cert server.pem --stats-tls-key server.key --stats-tls-ca ca.pem
 ```
+The optional `--stats-tls-ca` requires a trusted client certificate for every request on `--stats-addr`, including `/admin/snapshot`, `/admin/rebalance`, and `/metrics`. Omit it for server-only TLS.
+
 See `cargo test --test ops mtls_rotation_and_metrics` for an end-to-end certificate rotation example.
 
 ---
