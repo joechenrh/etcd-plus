@@ -441,14 +441,13 @@ impl Engine {
     ) -> Result<Vec<usize>, Error> {
         let cross = spans_multiple_shards(&req.key, &req.range_end) && self.shard_count() > 1;
         if cross {
-            let mut states: Vec<_> = self.states.iter().map(|s| s.write().unwrap()).collect();
-            if self.cfg.replication_factor > 0 && (0..states.len()).any(|i| !self.is_local_shard(i))
-            {
+            if self.cfg.replication_factor > 0 {
                 return Err((
                     status::UNIMPLEMENTED,
                     "cross-shard watch requires full replication".into(),
                 ));
             }
+            let mut states: Vec<_> = self.states.iter().map(|s| s.write().unwrap()).collect();
             if req.start_revision != 0 {
                 let i = shard_for_key(&req.key, states.len());
                 states[i].watch(req, tx, true, true);
@@ -486,11 +485,13 @@ impl Engine {
     }
 
     pub fn watch_progress(&self, shards: &[usize]) -> i64 {
-        let shard = match shards {
-            &[i] => i,
-            _ => 0,
-        };
-        self.states[shard].read().unwrap().rev
+        if let &[i] = shards {
+            let state = self.states[i].read().unwrap();
+            if self.is_local_shard(i) {
+                return state.rev;
+            }
+        }
+        self.states[0].read().unwrap().rev
     }
 
     pub fn leader_count(&self) -> usize {
@@ -1003,26 +1004,59 @@ impl Engine {
                 return state.read(&c);
             }
         }
+        let mut claimed = Vec::new();
         for id in leases {
             if self.leases.locate(id) == Some(i) {
                 continue;
             }
             let node = LeaseDirectory::creator(id, self.cfg.id);
             let result = if node == self.cfg.id {
-                self.claim(id, i).await
+                self.leases.claim(id, i)
             } else {
                 self.remote(node, PacketKind::Claim, i, id.to_be_bytes().to_vec())
                     .await
             };
             match result {
-                Ok(b) => c
-                    .grants
-                    .push(LeaseGrantRequest::decode(b.as_slice()).map_err(|_| unavailable())?),
+                Ok(b) => {
+                    c.grants
+                        .push(LeaseGrantRequest::decode(b.as_slice()).map_err(|_| unavailable())?);
+                    claimed.push((id, node));
+                }
                 Err((status::NOT_FOUND, _)) => continue,
                 Err(err) => return Err(err),
             }
         }
-        self.call(i, c, false).await
+        let is_txn = c.op.as_ref().is_some_and(|op| op.request_txn.is_some());
+        let result = self.call(i, c, false).await;
+        for (id, node) in claimed {
+            let local = self.is_local_shard(i);
+            if node == self.cfg.id && local {
+                continue;
+            }
+            let bound = if result.is_ok() && !is_txn {
+                true
+            } else if local {
+                self.leases.locate(id) == Some(i)
+            } else {
+                let lookup = Command {
+                    lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
+                    ..Default::default()
+                };
+                match self.call(i, lookup, false).await {
+                    Ok(_) => true,
+                    Err((status::NOT_FOUND, _)) => false,
+                    Err(_) => continue,
+                }
+            };
+            if node == self.cfg.id {
+                self.leases.finalize_claim(id, i, bound);
+            } else {
+                let mut data = id.to_be_bytes().to_vec();
+                data.push(u8::from(bound));
+                let _ = self.remote(node, PacketKind::FinalizeClaim, i, data).await;
+            }
+        }
+        result
     }
 
     pub async fn compact(&self, revision: i64) -> Reply {
@@ -2026,18 +2060,22 @@ pub(crate) mod tests {
     pub(crate) async fn watch_engine(dir: &std::path::Path) -> Arc<Engine> {
         let mut cfg = node_config(dir, "127.0.0.1:1".into());
         cfg.shards = 2;
-        Engine::recover(Arc::new(cfg), 1).await.0
+        let e = Engine::recover(Arc::new(cfg), 1).await.0;
+        e.states[0].write().unwrap().rev = 9;
+        e.states[1].write().unwrap().rev = 4;
+        e
     }
 
     #[tokio::test]
     async fn watch_progress_uses_single_shard_or_shard_zero() {
         let dir = tempfile::tempdir().unwrap();
         let e = watch_engine(dir.path()).await;
-        e.states[0].write().unwrap().rev = 9;
-        e.states[1].write().unwrap().rev = 4;
         assert_eq!(e.watch_progress(&[1]), 4);
         assert_eq!(e.watch_progress(&[0, 1]), 9);
         assert_eq!(e.watch_progress(&[]), 9);
+        e.local[1].store(false, Ordering::Relaxed);
+        e.states[1].write().unwrap().rev = 1;
+        assert_eq!(e.watch_progress(&[1]), 9);
     }
 
     #[tokio::test]

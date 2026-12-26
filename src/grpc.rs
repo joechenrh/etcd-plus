@@ -8,6 +8,7 @@ use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, HeaderValue, Response};
 use prost::Message;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 use tokio::net::TcpListener;
@@ -206,19 +207,22 @@ struct Watches<'a> {
     e: &'a Engine,
     tx: Sink,
     id: i64,
-    shards: Vec<usize>,
+    watches: HashMap<i64, Vec<usize>>,
 }
 
 impl Drop for Watches<'_> {
     fn drop(&mut self) {
         metrics::WATCHES.fetch_sub(1, Relaxed);
-        self.cancel(-1);
+        self.e.watch_cancel(&self.active_shards(), &self.tx, -1);
     }
 }
 
 impl Watches<'_> {
-    fn cancel(&self, id: i64) {
-        self.e.watch_cancel(&self.shards, &self.tx, id);
+    fn active_shards(&self) -> Vec<usize> {
+        let mut shards: Vec<_> = self.watches.values().flatten().copied().collect();
+        shards.sort_unstable();
+        shards.dedup();
+        shards
     }
 
     async fn handle(&mut self, q: WatchRequest) -> Result<(), Error> {
@@ -227,18 +231,21 @@ impl Watches<'_> {
                 self.id += 1;
                 w.watch_id = self.id
             }
-            self.shards
-                .extend(self.e.watch_create(w, self.tx.clone()).await?);
-            self.shards.sort_unstable();
-            self.shards.dedup();
+            let id = w.watch_id;
+            let shards = self.e.watch_create(w, self.tx.clone()).await?;
+            if !shards.is_empty() {
+                self.watches.entry(id).or_default().extend(shards);
+            }
         } else {
             let mut r = WatchResponse {
                 watch_id: -1,
-                header: header(self.e.watch_progress(&self.shards)),
+                header: header(self.e.watch_progress(&self.active_shards())),
                 ..Default::default()
             };
             if let Some(c) = q.cancel_request {
-                self.cancel(c.watch_id);
+                if let Some(shards) = self.watches.remove(&c.watch_id) {
+                    self.e.watch_cancel(&shards, &self.tx, c.watch_id);
+                }
                 r.watch_id = c.watch_id;
                 r.canceled = true
             }
@@ -263,7 +270,7 @@ async fn run(
             e,
             tx,
             id: 0,
-            shards: Vec::new(),
+            watches: HashMap::new(),
         };
         let stream = async {
             loop {
@@ -371,9 +378,9 @@ async fn dropping_watch_skips_unrelated_shard() {
         e: &e,
         tx,
         id: 0,
-        shards: Vec::new(),
+        watches: HashMap::new(),
     };
-    let key = b"/keyspaces/tidb/a/key";
+    let key = b"/keyspaces/tidb/b/key";
     let i = crate::shard::shard_for_key(key, e.shard_count());
     watches
         .handle(WatchRequest {
@@ -387,6 +394,38 @@ async fn dropping_watch_skips_unrelated_shard() {
         .unwrap();
     rx.try_recv().unwrap();
     assert!(!rx.is_closed());
+    watches
+        .handle(WatchRequest {
+            create_request: Some(WatchCreateRequest {
+                key: b"control".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rx.try_recv().unwrap();
+    assert_eq!(watches.active_shards(), [0, 1]);
+    watches
+        .handle(WatchRequest {
+            cancel_request: Some(WatchCancelRequest { watch_id: 2 }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rx.try_recv().unwrap();
+    assert_eq!(watches.active_shards(), [i]);
+    watches
+        .handle(WatchRequest {
+            progress_request: Some(WatchProgressRequest {}),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut buf = BytesMut::new();
+    rx.try_recv().unwrap().encode_into(&mut buf);
+    let progress = WatchResponse::decode(&buf[5..]).unwrap();
+    assert_eq!(progress.header.unwrap().revision, e.watch_progress(&[i]));
 
     std::thread::scope(|scope| {
         let guard = crate::multiraft::tests::lock_shard(&e, 1 - i);

@@ -3,7 +3,6 @@ use super::*;
 struct Reservation {
     lease: Lease,
     claim: Option<Claim>,
-    unverified_shard: Option<usize>,
 }
 
 struct Claim {
@@ -51,7 +50,6 @@ impl LeaseDirectory {
             Reservation {
                 lease: Lease::new(ttl),
                 claim: None,
-                unverified_shard: None,
             },
         );
         Ok(LeaseGrantResponse {
@@ -75,12 +73,9 @@ impl LeaseDirectory {
         }
     }
 
-    fn claim(&self, id: i64, i: usize) -> Reply {
+    pub(super) fn claim(&self, id: i64, i: usize) -> Reply {
         let mut g = self.grants.lock().unwrap();
         let grant = g.get_mut(&id).ok_or_else(missing)?;
-        if grant.unverified_shard.is_some() {
-            return Err(unavailable());
-        }
         let l = &grant.lease;
         if let Some(existing) = &mut grant.claim {
             if existing.shard != i {
@@ -97,6 +92,20 @@ impl LeaseDirectory {
             });
         }
         Ok(LeaseGrantRequest { id, ttl: l.ttl }.encode_to_vec())
+    }
+
+    pub(super) fn finalize_claim(&self, id: i64, shard: usize, bound: bool) {
+        let mut grants = self.grants.lock().unwrap();
+        if let Some(grant) = grants
+            .get_mut(&id)
+            .filter(|g| g.claim.as_ref().is_some_and(|c| c.shard == shard))
+        {
+            if bound {
+                grants.remove(&id);
+            } else {
+                grant.claim = None;
+            }
+        }
     }
 
     fn route(
@@ -117,9 +126,6 @@ impl LeaseDirectory {
                 Ok(LeaseRoute::Remote)
             };
         };
-        if grant.unverified_shard.is_some() {
-            return Err(unavailable());
-        }
         if let Some(claim) = grant
             .claim
             .as_ref()
@@ -191,7 +197,9 @@ impl LeaseDirectory {
                 .filter(|c| c.claimed_at.elapsed() >= FORWARD_TIMEOUT)
             {
                 // A sparse creator never applies a remote shard's successful binding.
-                grant.unverified_shard = (!is_local(c.shard)).then_some(c.shard);
+                if !is_local(c.shard) {
+                    return false;
+                }
                 grant.claim = None;
             }
             grant.lease.remaining() > 0
@@ -252,46 +260,6 @@ impl Engine {
         self.leases.grant(id, q)
     }
 
-    async fn verify_binding(&self, id: i64) -> Result<(), Error> {
-        if self.cfg.replication_factor == 0 {
-            return Ok(());
-        }
-        let shard = self
-            .leases
-            .grants
-            .lock()
-            .unwrap()
-            .get(&id)
-            .and_then(|g| g.unverified_shard);
-        let Some(shard) = shard else { return Ok(()) };
-        let lookup = Command {
-            lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
-            ..Default::default()
-        };
-        let bound = match self.call(shard, lookup, false).await {
-            Ok(_) => true,
-            Err((status::NOT_FOUND, _)) => false,
-            Err(err) => return Err(err),
-        };
-        let mut grants = self.leases.grants.lock().unwrap();
-        if let Some(g) = grants
-            .get_mut(&id)
-            .filter(|g| g.unverified_shard == Some(shard))
-        {
-            if bound {
-                grants.remove(&id);
-            } else {
-                g.unverified_shard = None;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn claim(&self, id: i64, i: usize) -> Reply {
-        self.verify_binding(id).await?;
-        self.leases.claim(id, i)
-    }
-
     pub async fn list(&self) -> Reply {
         let mut out = self.leases.local_leases();
         let peers: Vec<_> = self.peers.read().unwrap().keys().copied().collect();
@@ -310,7 +278,6 @@ impl Engine {
 
     pub async fn lease(&self, c: Command, local: bool) -> Reply {
         let id = c.lookup.as_ref().map_or_else(|| c.revoke[0], |q| q.id);
-        self.verify_binding(id).await?;
         let shard = match self
             .leases
             .route(id, &c, local, |i| self.is_local_shard(i))?
@@ -386,9 +353,13 @@ mod tests {
         assert_eq!(leases.claim(7, 0), Err(missing()));
         age_claim();
         leases.expire_claims(|_| false);
-        let grants = leases.grants.lock().unwrap();
-        assert!(grants[&7].claim.is_none());
-        assert_eq!(grants[&7].unverified_shard, Some(3));
+        assert!(!leases.grants.lock().unwrap().contains_key(&7));
+        assert_eq!(leases.claim(7, 3), Err(missing()));
+        leases.grant(7, grant).unwrap();
+        leases.claim(7, 3).unwrap();
+        age_claim();
+        leases.expire_claims(|i| i == 3);
+        leases.claim(7, 0).unwrap();
     }
 
     #[tokio::test]
@@ -474,8 +445,8 @@ mod tests {
         let key = b"/keyspaces/tidb/1/test".to_vec();
         if !restart {
             let id = e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap().id;
-            e.claim(id, 0).await.unwrap();
-            assert_eq!(e.claim(id, 1).await, Err(missing()));
+            e.leases.claim(id, 0).unwrap();
+            assert_eq!(e.leases.claim(id, 1), Err(missing()));
             e.leases
                 .grants
                 .lock()

@@ -556,6 +556,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sparse_watch_rejects_cross_shard_even_with_all_shards_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.shards = 2;
+        cfg.replication_factor = 1;
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        assert!(e.is_local_shard(0) && e.is_local_shard(1));
+        let (tx, _rx) = Sink::channel();
+        let req = WatchCreateRequest {
+            key: ROOT.to_vec(),
+            range_end: vec![0],
+            ..Default::default()
+        };
+        assert_eq!(
+            e.watch_create(req, tx).await.unwrap_err().0,
+            status::UNIMPLEMENTED
+        );
+    }
+
+    #[tokio::test]
     async fn sparse_rebalance_reconciles_interrupted_move() {
         let dir = tempfile::tempdir().unwrap();
         let nodes = start_cluster(dir.path(), &mut Default::default(), 16, 6, 3).await;
@@ -766,9 +786,42 @@ mod tests {
                     .grant(LeaseGrantRequest { id: 0, ttl: 60 })
                     .unwrap()
                     .id;
-                first.claim(unbound, i).await.unwrap();
-                sleep(FORWARD_TIMEOUT + TICK * 2).await;
-                first.claim(unbound, 0).await.unwrap();
+                let mut untaken = put(3);
+                untaken.request_put.as_mut().unwrap().lease = unbound;
+                let txn = RequestOp {
+                    request_txn: Some(TxnRequest {
+                        success: vec![get(false)],
+                        failure: vec![untaken],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                for client in [first, &nodes[5]] {
+                    let data = client.execute(txn.clone()).await.unwrap();
+                    assert!(TxnResponse::decode(data.as_slice()).unwrap().succeeded);
+                    first.lease(keep_alive(unbound), false).await.unwrap();
+                }
+                let mut ttl = keep_alive(unbound);
+                ttl.renew = false;
+                first.lease(ttl, false).await.unwrap();
+                assert!(
+                    LeaseLeasesResponse::decode(first.list().await.unwrap().as_slice())
+                        .unwrap()
+                        .leases
+                        .iter()
+                        .any(|l| l.id == unbound)
+                );
+                first
+                    .execute(RequestOp {
+                        request_put: Some(PutRequest {
+                            key: b"control".to_vec(),
+                            lease: unbound,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
                 let mut lookup = keep_alive(id);
                 lookup.lookup.as_mut().unwrap().keys = true;
                 let data = first.lease(lookup, false).await.unwrap();
@@ -778,7 +831,6 @@ mod tests {
                         .keys,
                     std::slice::from_ref(&key)
                 );
-                first.leases.remove_revoked(id);
             }
             first.lease(keep_alive(id), false).await.unwrap();
             let data = first.list().await.unwrap();
@@ -797,7 +849,12 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            first
+            let revoker = if i == 2 {
+                &nodes[leader as usize - 1]
+            } else {
+                first
+            };
+            revoker
                 .lease(
                     Command {
                         revoke: vec![id],
@@ -807,6 +864,33 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            if i == 2 {
+                timeout(Duration::from_secs(2), async {
+                    while nodes.iter().any(|node| node.leases.locate(id).is_some()) {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let data = first.list().await.unwrap();
+                assert!(!LeaseLeasesResponse::decode(data.as_slice())
+                    .unwrap()
+                    .leases
+                    .iter()
+                    .any(|l| l.id == id));
+                let mut ttl = keep_alive(id);
+                ttl.renew = false;
+                for cmd in [ttl, keep_alive(id)] {
+                    assert_eq!(
+                        first.lease(cmd, false).await.unwrap_err().0,
+                        status::NOT_FOUND
+                    );
+                }
+                assert_eq!(
+                    first.execute(put(4)).await.unwrap_err().0,
+                    status::NOT_FOUND
+                );
+            }
             let data = first.execute(get(false)).await.unwrap();
             assert!(RangeResponse::decode(data.as_slice())
                 .unwrap()

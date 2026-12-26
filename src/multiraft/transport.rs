@@ -10,6 +10,7 @@ pub(super) enum PacketKind {
     Reply = 4,
     ListLeases = 5,
     ShardMembership = 6,
+    FinalizeClaim = 7,
 }
 
 impl TryFrom<u8> for PacketKind {
@@ -23,6 +24,7 @@ impl TryFrom<u8> for PacketKind {
             4 => Ok(Self::Reply),
             5 => Ok(Self::ListLeases),
             6 => Ok(Self::ShardMembership),
+            7 => Ok(Self::FinalizeClaim),
             _ => Err(()),
         }
     }
@@ -296,7 +298,11 @@ async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io
             } else if kind == Ok(PacketKind::ListLeases) {
                 Ok(e.leases.local_leases().encode_to_vec())
             } else if kind == Ok(PacketKind::Claim) && b.len() == 8 {
-                e.claim(i64::from_be_bytes(b.try_into().unwrap()), i).await
+                e.leases.claim(i64::from_be_bytes(b.try_into().unwrap()), i)
+            } else if kind == Ok(PacketKind::FinalizeClaim) && b.len() == 9 && b[8] <= 1 {
+                let lease = i64::from_be_bytes(b[..8].try_into().unwrap());
+                e.leases.finalize_claim(lease, i, b[8] == 1);
+                Ok(vec![])
             } else if let Ok(c) = Command::decode(b) {
                 match kind {
                     Ok(PacketKind::Forward) => e.call(i, c, true).await,
@@ -339,11 +345,12 @@ mod tests {
             (4, Reply),
             (5, ListLeases),
             (6, ShardMembership),
+            (7, FinalizeClaim),
         ] {
             assert_eq!(packet(0, kind, 0, &[]).data[12], byte);
             assert_eq!(PacketKind::try_from(byte), Ok(kind));
         }
-        assert!(PacketKind::try_from(7).is_err());
+        assert!(PacketKind::try_from(8).is_err());
     }
 
     #[tokio::test(start_paused = true)]
