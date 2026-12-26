@@ -4,14 +4,20 @@ use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, Response};
 use prost::Message;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 use tokio::net::TcpListener;
 fn decode<T: Message + Default>(data: Bytes) -> Result<T, Error> {
     T::decode(data).map_err(|_| invalid("invalid protobuf"))
 }
 
-async fn rpc(e: &Engine, path: &str, b: Bytes) -> Reply {
+fn frame_message(msg: &impl Message) -> Bytes {
+    let mut buf = BytesMut::new();
+    append_frame(&mut buf, msg);
+    buf.freeze()
+}
+
+async fn rpc(e: &Engine, path: &str, b: Bytes) -> Result<Bytes, Error> {
     let mut op = RequestOp::default();
     match path {
         "/etcdserverpb.KV/Range" => op.request_range = Some(decode(b)?),
@@ -19,9 +25,12 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Reply {
         "/etcdserverpb.KV/DeleteRange" => op.request_delete_range = Some(decode(b)?),
         "/etcdserverpb.KV/Txn" => op.request_txn = Some(decode(b)?),
         "/etcdserverpb.KV/Compact" => {
-            return e.compact(decode::<CompactionRequest>(b)?.revision).await
+            return e
+                .compact(decode::<CompactionRequest>(b)?.revision)
+                .await
+                .map(|v| frame(&v))
         }
-        "/etcdserverpb.Lease/LeaseGrant" => return Ok(e.grant(decode(b)?)?.encode_to_vec()),
+        "/etcdserverpb.Lease/LeaseGrant" => return Ok(frame_message(&e.grant(decode(b)?)?)),
         "/etcdserverpb.Lease/LeaseRevoke" => {
             return e
                 .lease(
@@ -32,6 +41,7 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Reply {
                     false,
                 )
                 .await
+                .map(|v| frame(&v))
         }
         "/etcdserverpb.Lease/LeaseKeepAlive" | "/etcdserverpb.Lease/LeaseTimeToLive" => {
             let renew = path.ends_with("Alive");
@@ -55,39 +65,36 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Reply {
                 )
                 .await;
             let ttl = match result {
-                Ok(v) if !renew => return Ok(v),
+                Ok(v) if !renew => return Ok(frame(&v)),
                 Ok(v) => LeaseTimeToLiveResponse::decode(v.as_slice()).unwrap().ttl,
                 Err((5, _)) => -1,
                 Err(err) => return Err(err),
             };
             return Ok(if renew {
-                LeaseKeepAliveResponse {
+                frame_message(&LeaseKeepAliveResponse {
                     id,
                     ttl: ttl.max(0),
                     header: header(1),
-                }
-                .encode_to_vec()
+                })
             } else {
-                LeaseTimeToLiveResponse {
+                frame_message(&LeaseTimeToLiveResponse {
                     id,
                     ttl,
                     header: header(1),
                     ..Default::default()
-                }
-                .encode_to_vec()
+                })
             });
         }
         "/etcdserverpb.Lease/LeaseLeases" => {
             decode::<LeaseLeasesRequest>(b)?;
-            return e.list().await;
+            return e.list().await.map(|v| frame(&v));
         }
         "/etcdserverpb.Cluster/MemberList" => {
             decode::<MemberListRequest>(b)?;
-            return Ok(MemberListResponse {
+            return Ok(frame_message(&MemberListResponse {
                 header: header(1),
                 members: e.members(),
-            }
-            .encode_to_vec());
+            }));
         }
         "/etcdserverpb.Cluster/MemberAdd" => {
             let q = decode::<MemberAddRequest>(b)?;
@@ -110,32 +117,29 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Reply {
                 .change_member(MemberChange::Add(uri.authority().unwrap().to_string()))
                 .await?;
             let members = e.members();
-            return Ok(MemberAddResponse {
+            return Ok(frame_message(&MemberAddResponse {
                 header: header(1),
                 member: members.iter().find(|m| m.id == id).cloned(),
                 members,
-            }
-            .encode_to_vec());
+            }));
         }
         "/etcdserverpb.Cluster/MemberRemove" => {
             let id = decode::<MemberRemoveRequest>(b)?.id;
             e.change_member(MemberChange::Remove(id)).await?;
-            return Ok(MemberListResponse {
+            return Ok(frame_message(&MemberListResponse {
                 header: header(1),
                 members: e.members(),
-            }
-            .encode_to_vec());
+            }));
         }
         "/etcdserverpb.Maintenance/Alarm" if decode::<AlarmRequest>(b.clone())?.action == 0 => {
-            return Ok(AlarmResponse {
+            return Ok(frame_message(&AlarmResponse {
                 header: header(1),
                 alarms: vec![],
-            }
-            .encode_to_vec())
+            }))
         }
         _ => return Err((12, "unknown method".into())),
     }
-    e.execute(op).await
+    e.execute(op).await.map(|v| frame(&v))
 }
 
 async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Bytes>, Error> {
@@ -150,7 +154,7 @@ async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Byte
                 Err(invalid("truncated frame"))
             };
         };
-        let b = data.map_err(|_| invalid("stream reset"))?;
+        let b = data.map_err(|_| (1, "stream reset".into()))?;
         stream
             .flow_control()
             .release_capacity(b.len())
@@ -159,8 +163,7 @@ async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Byte
     }
 }
 
-async fn write(out: &mut SendStream<Bytes>, data: &[u8]) -> Result<(), Error> {
-    let mut b = frame(data);
+async fn write_bytes(out: &mut SendStream<Bytes>, mut b: Bytes) -> Result<(), Error> {
     while !b.is_empty() {
         out.reserve_capacity(b.len());
         let Some(Ok(n)) = std::future::poll_fn(|cx| out.poll_capacity(cx)).await else {
@@ -176,18 +179,23 @@ struct Watches<'a> {
     e: &'a Engine,
     tx: Sink,
     id: i64,
+    shards: BTreeSet<usize>,
 }
 
 impl Drop for Watches<'_> {
     fn drop(&mut self) {
         metrics::WATCHES.fetch_sub(1, Relaxed);
-        for s in &self.e.states {
-            s.write().unwrap().cancel(&self.tx, -1)
-        }
+        self.cancel(-1);
     }
 }
 
 impl Watches<'_> {
+    fn cancel(&self, id: i64) {
+        for &i in &self.shards {
+            self.e.states[i].write().unwrap().cancel(&self.tx, id);
+        }
+    }
+
     async fn handle(&mut self, q: WatchRequest) -> Result<(), Error> {
         if let Some(mut w) = q.create_request {
             if w.watch_id == 0 {
@@ -200,6 +208,7 @@ impl Watches<'_> {
             if cross && w.start_revision == 0 {
                 let mut states: Vec<_> = self.e.states.iter().map(|s| s.write().unwrap()).collect();
                 for (i, s) in states.iter_mut().enumerate() {
+                    self.shards.insert(i);
                     s.watch(w.clone(), self.tx.clone(), i == 0, true)
                 }
             } else {
@@ -210,6 +219,7 @@ impl Watches<'_> {
                     }
                     let mut state = self.e.states[i].write().unwrap();
                     if state.cold_targets_for_watch(&w).is_empty() {
+                        self.shards.insert(i);
                         state.watch(w, self.tx.clone(), true, cross);
                         break;
                     }
@@ -222,9 +232,7 @@ impl Watches<'_> {
                 ..Default::default()
             };
             if let Some(c) = q.cancel_request {
-                for s in &self.e.states {
-                    s.write().unwrap().cancel(&self.tx, c.watch_id)
-                }
+                self.cancel(c.watch_id);
                 r.watch_id = c.watch_id;
                 r.canceled = true
             }
@@ -245,7 +253,12 @@ async fn run(
         let (tx, mut rx) = Sink::channel();
         let overflow = tx.overflow.clone();
         metrics::WATCHES.fetch_add(1, Relaxed);
-        let mut watches = Watches { e, tx, id: 0 };
+        let mut watches = Watches {
+            e,
+            tx,
+            id: 0,
+            shards: BTreeSet::new(),
+        };
         let stream = async {
             loop {
                 tokio::select! {
@@ -253,7 +266,15 @@ async fn run(
                         let Some(b) = msg? else { return Ok(()) };
                         watches.handle(decode(b)?).await?
                     },
-                    Some(r) = rx.recv() => write(out, &r.encode()).await?
+                    Some(r) = rx.recv() => {
+                        let mut batch = BytesMut::new();
+                        r.encode_into(&mut batch);
+                        for _ in 1..16 {
+                            let Ok(next) = rx.try_recv() else { break };
+                            next.encode_into(&mut batch);
+                        }
+                        write_bytes(out, batch.freeze()).await?;
+                    }
                 }
             }
         };
@@ -270,7 +291,7 @@ async fn run(
         if path.ends_with("/LeaseKeepAlive") {
             metrics::observe_rpc(path, start, result.as_ref().err().map_or(0, |e| e.0));
         }
-        write(out, &result?).await?;
+        write_bytes(out, result?).await?;
         if !path.ends_with("KeepAlive") {
             break;
         }
@@ -328,4 +349,45 @@ pub async fn serve(listener: TcpListener, e: Arc<Engine>) {
             }
         });
     }
+}
+
+#[tokio::test]
+async fn dropping_watch_skips_unrelated_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = crate::multiraft::tests::watch_engine(dir.path()).await;
+    let (tx, mut rx) = Sink::channel();
+    metrics::WATCHES.fetch_add(1, Relaxed);
+    let mut watches = Watches {
+        e: &e,
+        tx,
+        id: 0,
+        shards: BTreeSet::new(),
+    };
+    let key = b"/keyspaces/tidb/a/key";
+    let i = shard_for_key(key, e.states.len());
+    watches
+        .handle(WatchRequest {
+            create_request: Some(WatchCreateRequest {
+                key: key.to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rx.try_recv().unwrap();
+    assert!(!rx.is_closed());
+
+    std::thread::scope(|scope| {
+        let guard = e.states[1 - i].read().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            drop(watches);
+            done.send(()).unwrap();
+        });
+        let result = finished.recv_timeout(std::time::Duration::from_secs(3));
+        drop(guard);
+        result.unwrap();
+    });
+    assert!(rx.is_closed());
 }

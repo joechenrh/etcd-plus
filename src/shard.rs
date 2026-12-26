@@ -1,10 +1,11 @@
 use crate::pb::*;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -166,7 +167,7 @@ pub struct Command {
 }
 
 impl RequestOp {
-    pub fn visit(&self, f: &mut impl FnMut(&[u8], &[u8], Option<i64>)) {
+    pub fn visit<'a>(&'a self, f: &mut impl FnMut(&'a [u8], &[u8], Option<i64>)) {
         if let Some(r) = &self.request_range {
             f(&r.key, &r.range_end, None)
         }
@@ -364,28 +365,45 @@ pub struct Sink {
     pub overflow: Arc<Notify>,
 }
 
-pub struct Delivery {
-    response: WatchResponse,
+struct WatchEvents {
     events: Vec<Arc<Event>>,
     prev_kv: bool,
+    encoded: OnceLock<Bytes>,
+}
+
+impl WatchEvents {
+    fn encoded(&self) -> &Bytes {
+        self.encoded.get_or_init(|| {
+            // A WatchResponse containing only field 11 can follow any watch's header and ID.
+            let mut buf = BytesMut::new();
+            for event in &self.events {
+                if self.prev_kv || event.prev_kv.is_none() {
+                    prost::encoding::message::encode(11, event.as_ref(), &mut buf);
+                } else {
+                    let current = Event {
+                        kind: event.kind,
+                        kv: event.kv.clone(),
+                        prev_kv: None,
+                    };
+                    prost::encoding::message::encode(11, &current, &mut buf);
+                }
+            }
+            buf.freeze()
+        })
+    }
+}
+
+pub struct Delivery {
+    response: WatchResponse,
+    events: Option<Arc<WatchEvents>>,
 }
 
 impl Delivery {
-    pub fn encode(mut self) -> Vec<u8> {
-        self.response.events = self
-            .events
-            .into_iter()
-            .map(|e| Event {
-                kind: e.kind,
-                kv: e.kv.clone(),
-                prev_kv: if self.prev_kv {
-                    e.prev_kv.clone()
-                } else {
-                    None
-                },
-            })
-            .collect();
-        self.response.encode_to_vec()
+    pub fn encode_into(&self, buf: &mut BytesMut) {
+        match &self.events {
+            Some(events) => append_frame_with_fields(buf, &self.response, events.encoded()),
+            None => append_frame(buf, &self.response),
+        }
     }
 }
 
@@ -404,8 +422,7 @@ impl Sink {
     pub fn send(&self, response: WatchResponse) {
         self.deliver(Delivery {
             response,
-            events: vec![],
-            prev_kv: false,
+            events: None,
         });
     }
 
@@ -456,10 +473,7 @@ fn index(req: &WatchCreateRequest) -> Vec<u8> {
 }
 
 impl Watch {
-    fn dispatch(&self, r: i64, events: &[Arc<Event>]) -> Option<Dispatch> {
-        if r < self.req.start_revision {
-            return None;
-        }
+    fn matching_events(&self, events: &[Arc<Event>]) -> Option<Arc<WatchEvents>> {
         let events: Vec<_> = events
             .iter()
             .filter(|e| {
@@ -473,19 +487,23 @@ impl Watch {
             .cloned()
             .collect();
         (!events.is_empty()).then(|| {
-            Dispatch(
-                self.tx.clone(),
-                Delivery {
-                    response: WatchResponse {
-                        watch_id: self.req.watch_id,
-                        header: header(r),
-                        ..Default::default()
-                    },
-                    events,
-                    prev_kv: self.req.prev_kv,
-                },
-            )
+            Arc::new(WatchEvents {
+                events,
+                prev_kv: self.req.prev_kv,
+                encoded: OnceLock::new(),
+            })
         })
+    }
+
+    fn delivery(&self, revision: i64, events: Arc<WatchEvents>) -> Delivery {
+        Delivery {
+            response: WatchResponse {
+                watch_id: self.req.watch_id,
+                header: header(revision),
+                ..Default::default()
+            },
+            events: Some(events),
+        }
     }
 }
 
@@ -1215,8 +1233,20 @@ impl Shard {
                 }
             }
             for p in touched {
+                let mut batches = HashMap::new();
                 for w in &self.hub.prefixes[&p] {
-                    dispatches.extend(w.dispatch(self.rev, &self.changes))
+                    let req = &w.req;
+                    if self.rev < req.start_revision {
+                        continue;
+                    }
+                    let key = (&req.key, &req.range_end, &req.filters, req.prev_kv);
+                    if let Some(events) = batches
+                        .entry(key)
+                        .or_insert_with(|| w.matching_events(&self.changes))
+                    {
+                        dispatches
+                            .push(Dispatch(w.tx.clone(), w.delivery(self.rev, events.clone())));
+                    }
                 }
             }
             self.changes.clear()
@@ -1259,10 +1289,9 @@ impl Shard {
             for batch in events.chunk_by(|a, b| {
                 a.kv.as_ref().unwrap().mod_revision == b.kv.as_ref().unwrap().mod_revision
             }) {
-                if let Some(Dispatch(tx, d)) =
-                    w.dispatch(batch[0].kv.as_ref().unwrap().mod_revision, batch)
-                {
-                    if !tx.deliver(d) {
+                if let Some(events) = w.matching_events(batch) {
+                    let revision = batch[0].kv.as_ref().unwrap().mod_revision;
+                    if !w.tx.deliver(w.delivery(revision, events)) {
                         return;
                     }
                 }
@@ -1602,7 +1631,14 @@ mod tests {
         assert!(rx.try_recv().unwrap().response.created);
         for version in 1..=2 {
             let replay = rx.try_recv().unwrap();
-            assert_eq!(replay.events[0].kv.as_ref().unwrap().version, version);
+            assert_eq!(
+                replay.events.unwrap().events[0]
+                    .kv
+                    .as_ref()
+                    .unwrap()
+                    .version,
+                version
+            );
         }
     }
 
@@ -1698,12 +1734,12 @@ mod tests {
         let c = put(b"x", 0);
         s.apply(&c, false, &mut vec![]).unwrap();
         let (tx, mut rx) = Sink::channel();
-        for watch_id in [1, 2] {
+        for watch_id in 1..=4 {
             s.watch(
                 WatchCreateRequest {
                     key: b"x".into(),
                     watch_id,
-                    prev_kv: watch_id == 2,
+                    prev_kv: watch_id > 2,
                     ..Default::default()
                 },
                 tx.clone(),
@@ -1718,13 +1754,35 @@ mod tests {
         for d in dispatches {
             d.send()
         }
-        let first = rx.try_recv().unwrap();
-        let second = rx.try_recv().unwrap();
-        assert!(Arc::ptr_eq(&first.events[0], &second.events[0]));
-        for d in [first, second] {
-            let response = WatchResponse::decode(d.encode().as_slice()).unwrap();
-            assert_eq!(response.events[0].prev_kv.is_some(), response.watch_id == 2);
+        let mut buf = BytesMut::new();
+        for _ in 0..2 {
+            let first = rx.try_recv().unwrap();
+            let second = rx.try_recv().unwrap();
+            first.encode_into(&mut buf);
+            second.encode_into(&mut buf);
+            assert!(std::ptr::eq(
+                first.events.unwrap().encoded(),
+                second.events.unwrap().encoded()
+            ));
         }
+        let event = s.events(s.rev).pop().unwrap();
+        assert!(event.prev_kv.is_some());
+        for watch_id in 1..=4 {
+            let mut expected = (*event).clone();
+            if watch_id <= 2 {
+                expected.prev_kv = None;
+            }
+            assert_eq!(
+                WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap(),
+                WatchResponse {
+                    header: header(s.rev),
+                    watch_id,
+                    events: vec![expected],
+                    ..Default::default()
+                }
+            );
+        }
+        assert!(buf.is_empty());
     }
 
     #[tokio::test]

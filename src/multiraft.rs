@@ -372,6 +372,8 @@ impl LeaseState {
     }
 }
 
+type Quotas = Mutex<HashMap<Arc<str>, Arc<Semaphore>>>;
+
 pub struct Engine {
     lease_states: Vec<LeaseState>,
     uploads: Vec<Arc<Upload>>,
@@ -391,7 +393,7 @@ pub struct Engine {
     waiting: Mutex<HashMap<u64, Response>>,
     next: AtomicU64,
     grants: Mutex<HashMap<i64, Reservation>>,
-    quotas: Mutex<HashMap<String, Arc<Semaphore>>>,
+    quotas: Vec<Quotas>,
 }
 
 fn packet(id: u64, kind: u8, shard: usize, data: &[u8]) -> Packet {
@@ -1281,7 +1283,7 @@ impl Engine {
             waiting: Mutex::default(),
             next: AtomicU64::new(now() as u64 * 1000),
             grants: Mutex::default(),
-            quotas: Mutex::default(),
+            quotas: (0..n).map(|_| Mutex::default()).collect(),
             uploads: (0..n).map(|_| Arc::default()).collect(),
             rehydrating: Mutex::default(),
         });
@@ -1479,16 +1481,18 @@ impl Engine {
                 op.visit(&mut |k, _, mutation| {
                     if mutation.is_some() {
                         if let Some((ks, _)) = split(k) {
-                            keys.insert(ks.to_owned());
+                            keys.insert(ks);
                         }
                     }
                 });
-                let mut quotas = self.quotas.lock().unwrap();
+                let mut quotas = self.quotas[i].lock().unwrap();
                 for key in keys {
-                    let q = quotas
-                        .entry(key)
-                        .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.quota)));
-                    permits.push(q.clone().try_acquire_owned().map_err(|_| {
+                    let q = quotas.get(key).cloned().unwrap_or_else(|| {
+                        let q = Arc::new(Semaphore::new(self.cfg.quota));
+                        quotas.insert(Arc::from(key), q.clone());
+                        q
+                    });
+                    permits.push(q.try_acquire_owned().map_err(|_| {
                         metrics::REJECTIONS.fetch_add(1, Ordering::Relaxed);
                         (8, "too many requests for keyspace".into())
                     })?)
@@ -2852,8 +2856,14 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
 use crate::s3::mock_s3;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) async fn watch_engine(dir: &std::path::Path) -> Arc<Engine> {
+        let mut cfg = node_config(dir, "127.0.0.1:1".into());
+        cfg.shards = 2;
+        Engine::recover(Arc::new(cfg), 1).await.0
+    }
 
     #[tokio::test]
     async fn stalled_sync_holds_follower_replies_but_allows_other_shards_to_append() {

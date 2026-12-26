@@ -401,6 +401,19 @@ pub struct AlarmResponse {
     pub alarms: Vec<AlarmMember>,
 }
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+pub fn append_frame(buf: &mut BytesMut, msg: &impl Message) {
+    append_frame_with_fields(buf, msg, &[]);
+}
+
+pub fn append_frame_with_fields(buf: &mut BytesMut, msg: &impl Message, fields: &[u8]) {
+    let len = msg.encoded_len() + fields.len();
+    buf.reserve(5 + len);
+    buf.put_u8(0);
+    buf.put_u32(len as u32);
+    msg.encode(buf).unwrap();
+    buf.extend_from_slice(fields);
+}
+
 pub fn frame(data: &[u8]) -> Bytes {
     let mut out = BytesMut::with_capacity(data.len() + 5);
     out.put_u8(0);
