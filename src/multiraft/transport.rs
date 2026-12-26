@@ -176,14 +176,15 @@ async fn connection(
             };
             s
         } else {
-            match timeout(Duration::from_secs(2), e.cfg.peer_tls.connect(&addr)).await {
-                Ok(Ok(mut s)) => {
-                    if s.write_u64(e.cfg.id).await.is_err() {
-                        sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    s
-                }
+            match timeout(Duration::from_secs(2), async {
+                let mut s = e.cfg.peer_tls.connect(&addr).await?;
+                s.write_u64(e.cfg.id).await?;
+                s.flush().await?;
+                Ok::<_, io::Error>(s)
+            })
+            .await
+            {
+                Ok(Ok(s)) => s,
                 _ => {
                     sleep(Duration::from_millis(100)).await;
                     while raft_rx.try_recv().is_ok() {}
@@ -222,6 +223,7 @@ async fn writer(
             p = rpc_rx.recv() => p,
             _ = sleep(Duration::from_secs(3)) => {
                 s.write_all(&0u32.to_be_bytes()).await?;
+        s.flush().await?;
                 continue;
             }
         }) else {
@@ -240,6 +242,7 @@ async fn writer(
             }
         }
         s.write_all(&buf).await?;
+        s.flush().await?;
         for tx in sent {
             let _ = tx.send(());
         }
@@ -247,21 +250,41 @@ async fn writer(
     Ok(())
 }
 
+async fn read_exact_timeout(
+    s: &mut tokio::io::BufReader<tokio::io::ReadHalf<Socket>>,
+    mut buf: &mut [u8],
+    limit: Duration,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = timeout(limit, s.read(buf)).await??;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
 async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io::Result<()> {
     let mut s = tokio::io::BufReader::with_capacity(64 << 10, s);
+    let limit = Duration::from_secs(10);
     loop {
-        let n = timeout(Duration::from_secs(10), s.read_u32()).await?? as usize;
+        let mut len = [0; 4];
+        read_exact_timeout(&mut s, &mut len, limit).await?;
+        let n = u32::from_be_bytes(len) as usize;
         if n == 0 {
             continue;
         }
         if !(13..=128 << 20).contains(&n) {
             return Ok(());
         }
-        let id = s.read_u64().await?;
-        let kind = PacketKind::try_from(s.read_u8().await?);
-        let i = s.read_u32().await? as usize;
+        let mut header = [0; 13];
+        read_exact_timeout(&mut s, &mut header, limit).await?;
+        let id = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let kind = PacketKind::try_from(header[8]);
+        let i = u32::from_be_bytes(header[9..].try_into().unwrap()) as usize;
         let mut data = vec![0; n - 13];
-        s.read_exact(&mut data).await?;
+        read_exact_timeout(&mut s, &mut data, limit).await?;
         if kind == Ok(PacketKind::Reply) {
             if let Some(tx) = e.waiting.lock().unwrap().remove(&id) {
                 let _ = tx.send(if i == 0 {
@@ -351,6 +374,29 @@ mod tests {
             assert_eq!(PacketKind::try_from(byte), Ok(kind));
         }
         assert!(PacketKind::try_from(8).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_timeout_resets_on_progress() {
+        let (mut tx, rx) = tokio::io::duplex(16);
+        let (input, _) = tokio::io::split(Box::new(rx) as Socket);
+        let mut reader = tokio::io::BufReader::new(input);
+        let limit = Duration::from_secs(10);
+        let mut buf = [0; 3];
+        let (result, ()) = tokio::join!(read_exact_timeout(&mut reader, &mut buf, limit), async {
+            for byte in b"abc" {
+                sleep(Duration::from_secs(6)).await;
+                tx.write_u8(*byte).await.unwrap();
+            }
+        });
+        result.unwrap();
+        assert_eq!(&buf, b"abc");
+        tx.write_u8(1).await.unwrap();
+        let err = read_exact_timeout(&mut reader, &mut buf, limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(buf[0], 1);
     }
 
     #[tokio::test(start_paused = true)]

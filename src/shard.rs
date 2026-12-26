@@ -1193,18 +1193,6 @@ impl Shard {
             if topo.version != self.topology.as_ref().map_or(1, |old| old.version + 1) {
                 return Err((status::UNAVAILABLE, "topology changed concurrently".into()));
             }
-            if self
-                .intent
-                .as_ref()
-                .is_some_and(|intent| !topo.voters_in(intent))
-            {
-                return Err((
-                    status::FAILED_PRECONDITION,
-                    "target member is not in cluster membership".into(),
-                ));
-            }
-            self.topology = Some(topo.clone());
-            return Ok(vec![]);
         }
         if let Some(intent) = &c.intent {
             // Concurrent coordinators may have built targets from the same previous intent.
@@ -1214,17 +1202,24 @@ impl Shard {
                     "membership changed concurrently".into(),
                 ));
             }
-            if self
-                .topology
-                .as_ref()
-                .is_some_and(|topo| !topo.voters_in(intent))
-            {
-                return Err((
-                    status::FAILED_PRECONDITION,
-                    "member still hosts data shards; rebalance before removing".into(),
-                ));
+        }
+        if c.topology.is_some() || c.intent.is_some() {
+            let topology = c.topology.as_ref().or(self.topology.as_ref());
+            let intent = c.intent.as_ref().or(self.intent.as_deref());
+            if let (Some(topo), Some(intent)) = (topology, intent) {
+                if !topo.voters_in(intent) {
+                    return Err((
+                        status::FAILED_PRECONDITION,
+                        "data shard voter is not in cluster membership".into(),
+                    ));
+                }
             }
-            self.intent = Some(Arc::new(intent.clone()));
+            if let Some(topo) = &c.topology {
+                self.topology = Some(topo.clone());
+            }
+            if let Some(intent) = &c.intent {
+                self.intent = Some(Arc::new(intent.clone()));
+            }
             return Ok(vec![]);
         }
         if c.compact != 0 {
@@ -1748,6 +1743,17 @@ mod tests {
         );
         apply(intent(&[1, 2], 2)).unwrap();
         apply(placement(2, 3)).unwrap();
+
+        let pair = |id, t, v| Command {
+            topology: placement(id, t).topology,
+            ..intent(&[1], v)
+        };
+        for invalid in [pair(1, 3, 3), pair(1, 4, 2), pair(2, 4, 3)] {
+            apply(invalid).unwrap_err();
+        }
+        apply(pair(1, 4, 3)).unwrap();
+        assert_eq!(state.topology, placement(1, 4).topology);
+        assert_eq!(state.intent.as_deref(), intent(&[1], 3).intent.as_ref());
     }
 
     #[test]

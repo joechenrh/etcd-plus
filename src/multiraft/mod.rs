@@ -249,6 +249,7 @@ async fn retire_shard(e: &Engine, i: usize, seq: u64) {
     })
     .await
     .unwrap();
+    e.retired_seqs.lock().unwrap().insert(i, seq);
     e.disk.send(Write::Checkpoint(i as u32, seq)).unwrap();
 }
 
@@ -356,6 +357,7 @@ struct Group {
     seq: u64,
     applied: u64,
     last_snap: u64,
+    checkpoint_needed: bool,
     pending: HashMap<Vec<u8>, (Instant, Command, Response)>,
     reads: Vec<(u64, Vec<u8>)>,
     ack: HashMap<u64, Instant>,
@@ -423,6 +425,7 @@ pub struct Engine {
     epoch: Instant,
     peers: RwLock<HashMap<u64, PeerHandle>>,
     memberships: RwLock<Vec<Membership>>,
+    retired_seqs: Mutex<HashMap<usize, u64>>,
     changes: tokio::sync::Mutex<()>,
     waiting: Mutex<HashMap<u64, Response>>,
     next: AtomicU64,
@@ -600,7 +603,7 @@ impl Engine {
         let mut states = vec![];
         let mut stores = vec![];
         let mut seq = vec![0; n];
-        let mut retired = HashSet::new();
+        let mut retired = HashMap::new();
         let initial = Membership {
             max_id: *cfg.peers.keys().next_back().unwrap(),
             members: cfg
@@ -641,7 +644,7 @@ impl Engine {
             if let Some(last) = retired_at {
                 seq[i] = last;
                 checkpoints.insert(i as u32, last);
-                retired.insert(i);
+                retired.insert(i, last);
             }
             if path.try_exists().unwrap() {
                 let bytes = fs::read(path).unwrap();
@@ -704,7 +707,7 @@ impl Engine {
         let local: Vec<_> = (0..n).map(|_| AtomicBool::new(false)).collect();
         let mut bootstrap = vec![];
         for (i, store) in stores.into_iter().enumerate() {
-            if retired.contains(&i) {
+            if retired.contains_key(&i) {
                 continue;
             }
             let recovered = seq[i] != 0 || store.first_index().unwrap() != 1;
@@ -760,6 +763,7 @@ impl Engine {
         let e = Arc::new(Self {
             local,
             memberships: RwLock::new(memberships),
+            retired_seqs: Mutex::new(retired),
             changes: Default::default(),
             rehydrate_limit: Arc::new(Semaphore::new(cfg.cold_max_rehydrate)),
             cfg,
@@ -1135,6 +1139,7 @@ impl Group {
             pending: HashMap::new(),
             reads: vec![],
             ack: HashMap::new(),
+            checkpoint_needed: false,
             snapshotting: None,
             cached: None,
             term: 0,
@@ -1623,6 +1628,7 @@ impl Group {
             }
             if ent.get_entry_type() == EntryType::EntryConfChange {
                 self.apply_change(e, &ent);
+                self.checkpoint_needed |= self.id == 0 && e.cfg.s3.is_some() && self.leader();
                 continue;
             }
             let c = Command::decode(ent.data.as_slice()).unwrap();
@@ -1653,6 +1659,9 @@ impl Group {
                 &mut dispatches,
             );
 
+            if c.topology.is_some() && r.is_ok() {
+                self.checkpoint_needed |= self.id == 0 && e.cfg.s3.is_some() && self.leader();
+            }
             e.leases.bind_on_apply(self.id as usize, &state, &c);
             if self.leader() {
                 for grant in &c.grants {
@@ -1688,7 +1697,9 @@ impl Group {
                 }
             }
         }
-        if self.applied - self.last_snap >= e.cfg.checkpoint_interval as u64 {
+        if self.checkpoint_needed
+            || self.applied - self.last_snap >= e.cfg.checkpoint_interval as u64
+        {
             self.checkpoint_now(e);
         }
     }
@@ -1718,6 +1729,7 @@ impl Group {
                 entries,
             };
             let capture = self.state.read().unwrap().capture();
+            self.checkpoint_needed = false;
             self.snapshotting = Some(save_snapshot(
                 e,
                 self.id,
@@ -1954,7 +1966,12 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                     MemStorage::new(),
                     e.states[i].clone(),
                     Membership::default(),
-                    retired_seq(&e.cfg.dir.join("snap"), i).unwrap_or_default(),
+                    e.retired_seqs
+                        .lock()
+                        .unwrap()
+                        .get(&i)
+                        .copied()
+                        .unwrap_or_default(),
                     false,
                 ));
                 slots.insert(i, slot);
@@ -2574,6 +2591,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn topology_commit_uploads_control_checkpoint() {
+        let (endpoint, _) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let _e = single_node(dir.path(), Some(s3.clone())).await;
+        let bytes = s3.get_object(&checkpoint_key(0)).await.unwrap().unwrap();
+        let snap = Record::decode(bytes.as_slice()).unwrap().snap.unwrap();
+        let image = Image::decode(snap.data.as_slice()).unwrap();
+        assert_eq!(image.topology().unwrap().unwrap().shards[0].voters, vec![1]);
+    }
+
+    #[tokio::test]
     async fn shared_checkpoint_excludes_local_raft_state() {
         let (endpoint, _) = mock_s3::start().await;
         let s3 = test_s3(endpoint);
@@ -2646,6 +2675,12 @@ pub(crate) mod tests {
             while !e.lease_states[0].is_ready(e.now_ns()) {
                 sleep(Duration::from_millis(10)).await;
             }
+            if e.cfg.s3.is_some() {
+                e.reconcile().await;
+                while *e.uploads[0].uploaded.lock().await == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
         })
         .await
         .unwrap();
@@ -2685,6 +2720,7 @@ pub(crate) mod tests {
             pending: HashMap::new(),
             reads: vec![],
             ack: HashMap::new(),
+            checkpoint_needed: false,
             snapshotting: None,
             cached: None,
             term: 0,

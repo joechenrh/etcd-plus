@@ -43,6 +43,24 @@ impl ReconfigIntent {
     }
 }
 
+impl Shard {
+    fn topology_without(&self, id: u64, memberships: &[Membership]) -> Topology {
+        let mut topo = self.topology.clone().unwrap_or_else(|| Topology {
+            version: 0,
+            shards: memberships
+                .iter()
+                .enumerate()
+                .map(|(i, m)| m.placement(i))
+                .collect(),
+        });
+        for shard in topo.shards.iter_mut().skip(1) {
+            shard.voters.retain(|&v| v != id);
+        }
+        topo.version += 1;
+        topo
+    }
+}
+
 impl Engine {
     pub fn members(&self) -> Vec<Member> {
         self.memberships.read().unwrap()[0]
@@ -88,7 +106,7 @@ impl Engine {
             }
         }
         let removing = matches!(change, MemberChange::Remove(_));
-        let (id, intent) = {
+        let (id, intent, topology) = {
             let state = self.states[0].read().unwrap();
             let memberships = self.memberships.read().unwrap();
             let first = &memberships[0];
@@ -128,20 +146,24 @@ impl Engine {
                     id
                 }
             };
+            let topology = if removing && self.cfg.replication_factor == 0 && self.cfg.shards > 1 {
+                Some(state.topology_without(id, &memberships))
+            } else {
+                None
+            };
             (
                 id,
                 ReconfigIntent {
                     version: state.intent.as_ref().map_or(1, |old| old.version + 1),
                     members,
                 },
+                topology,
             )
         };
-        if removing && self.cfg.replication_factor == 0 {
-            self.remove_from_placements(id).await?;
-        }
         self.call(
             0,
             Command {
+                topology,
                 intent: Some(intent.clone()),
                 ..Default::default()
             },
@@ -160,26 +182,6 @@ impl Engine {
         })
         .await
         .map_err(|_| unavailable())
-    }
-
-    async fn remove_from_placements(&self, id: u64) -> Result<(), Error> {
-        let Some(mut topology) = self.states[0].read().unwrap().topology.clone() else {
-            return Ok(());
-        };
-        for shard in topology.shards.iter_mut().skip(1) {
-            shard.voters.retain(|&v| v != id);
-        }
-        topology.version += 1;
-        self.call(
-            0,
-            Command {
-                topology: Some(topology),
-                ..Default::default()
-            },
-            false,
-        )
-        .await?;
-        Ok(())
     }
 
     pub async fn rebalance(
@@ -935,12 +937,16 @@ mod tests {
                 version: 1,
                 members,
             };
-            leader.remove_from_placements(removed).await.unwrap();
+            let topology = leader.states[0]
+                .read()
+                .unwrap()
+                .topology_without(removed, &leader.memberships.read().unwrap());
             let change = intent.pending_change(&leader.memberships.read().unwrap()[0]);
             leader
                 .call(
                     0,
                     Command {
+                        topology: Some(topology),
                         intent: Some(intent),
                         ..Default::default()
                     },
