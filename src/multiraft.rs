@@ -8,7 +8,8 @@ use raft::{
     RawNode, StateRole, Storage,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fs, io,
     sync::{
         atomic::{
@@ -303,6 +304,7 @@ struct Group {
     snapshotting: Option<oneshot::Receiver<Option<EncodedSnapshot>>>,
     cached: Option<EncodedSnapshot>,
     term: u64,
+    expirations: BinaryHeap<Reverse<(i64, i64)>>,
     membership: Membership,
 }
 
@@ -1988,6 +1990,7 @@ impl Group {
             snapshotting: None,
             cached: None,
             term: 0,
+            expirations: BinaryHeap::new(),
             membership,
         }
     }
@@ -2308,26 +2311,31 @@ impl Group {
         }
         if self.term != self.node.raft.term {
             self.term = self.node.raft.term;
-            for l in self.state.write().unwrap().leases.values() {
-                l.clear_expiring();
-                l.extend_deadline()
-            }
+            let state = self.state.write().unwrap();
+            self.expirations = state
+                .leases
+                .iter()
+                .map(|(&id, l)| {
+                    l.clear_expiring();
+                    l.extend_deadline();
+                    Reverse((l.deadline_ms(), id))
+                })
+                .collect();
         }
         self.publish(e);
-        let expired = |l: &Lease| l.remaining() == 0 && !l.is_expiring();
-        if !self.state.read().unwrap().leases.values().any(expired) {
+        let now_ms = now();
+        if self
+            .expirations
+            .peek()
+            .is_none_or(|Reverse((dl, _))| *dl > now_ms)
+        {
             return;
         }
-        let mut revoke = vec![];
-        {
-            let state = self.state.write().unwrap();
-            for (&id, l) in state.leases.iter() {
-                if expired(l) {
-                    l.mark_expiring();
-                    revoke.push(id);
-                }
-            }
+        let candidates = self.expiration_candidates(now_ms);
+        if candidates.is_empty() {
+            return;
         }
+        let revoke = self.mark_expired(candidates, now_ms);
         if !revoke.is_empty() {
             self.request(
                 e,
@@ -2338,6 +2346,55 @@ impl Group {
                 oneshot::channel().0,
             )
         }
+    }
+
+    fn expiration_candidates(&mut self, now_ms: i64) -> Vec<i64> {
+        let mut due = HashSet::new();
+        while let Some(&Reverse((dl, id))) = self.expirations.peek() {
+            if dl > now_ms {
+                break;
+            }
+            self.expirations.pop();
+            due.insert(id);
+        }
+        let state = self.state.read().unwrap();
+        due.into_iter()
+            .filter(|&id| {
+                Self::expired_or_requeue(&state, &mut self.expirations, id, now_ms).is_some()
+            })
+            .collect()
+    }
+
+    fn mark_expired(&mut self, mut candidates: Vec<i64>, now_ms: i64) -> Vec<i64> {
+        // KeepAlive can renew under a read lock until this exclusive check and mark.
+        let state = self.state.write().unwrap();
+        candidates.retain(|&id| {
+            let Some(l) = Self::expired_or_requeue(&state, &mut self.expirations, id, now_ms)
+            else {
+                return false;
+            };
+            l.mark_expiring();
+            true
+        });
+        candidates
+    }
+
+    fn expired_or_requeue<'a>(
+        state: &'a Shard,
+        expirations: &mut BinaryHeap<Reverse<(i64, i64)>>,
+        id: i64,
+        now_ms: i64,
+    ) -> Option<&'a Lease> {
+        let l = state.leases.get(&id)?;
+        if l.is_expiring() {
+            return None;
+        }
+        let deadline = l.deadline_ms();
+        if deadline > now_ms {
+            expirations.push(Reverse((deadline, id)));
+            return None;
+        }
+        Some(l)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -2455,7 +2512,8 @@ impl Group {
                 let mut g = e.grants.lock().unwrap();
                 let mut bound = e.bound.write().unwrap();
                 for grant in &c.grants {
-                    if state.leases.contains_key(&grant.id) {
+                    if let Some(l) = state.leases.get(&grant.id) {
+                        self.expirations.push(Reverse((l.deadline_ms(), grant.id)));
                         bound.insert(grant.id, self.id as usize);
                         g.remove(&grant.id);
                     } else if let Some(reservation) = g.get_mut(&grant.id) {
@@ -2581,6 +2639,7 @@ impl Group {
                 bound.remove(id);
             }
             state.restore(image);
+            self.expirations.clear();
             for id in state.leases.keys() {
                 grants.remove(id);
             }
@@ -3682,25 +3741,27 @@ pub(crate) mod tests {
             snapshotting: None,
             cached: None,
             term: 0,
+            expirations: BinaryHeap::new(),
             membership: e.memberships.read().unwrap()[0].clone(),
         };
         for id in [1, 2] {
             Arc::make_mut(&mut g.state.write().unwrap().leases).insert(id, Lease::new(1));
         }
         let state = g.state.clone();
-        let wait_for_expiry = async || {
-            while state.read().unwrap().leases[&2].remaining() > 0 {
+        let wait_for_expiry = async |id| {
+            while state.read().unwrap().leases[&id].remaining() > 0 {
                 sleep(Duration::from_millis(10)).await;
             }
         };
-        wait_for_expiry().await;
+        wait_for_expiry(2).await;
         g.state.write().unwrap().leases[&2].mark_expiring();
         g.node.campaign().unwrap();
         g.tick(&e);
         assert!(g.state.read().unwrap().leases[&2].remaining() > 0);
         assert!(!g.state.read().unwrap().leases[&2].is_expiring());
 
-        wait_for_expiry().await;
+        wait_for_expiry(2).await;
+        wait_for_expiry(1).await;
         let before = g.node.raft.raft_log.last_index();
         g.state.read().unwrap().read(&keep_alive(1)).unwrap();
         g.tick(&e);
@@ -3708,6 +3769,21 @@ pub(crate) mod tests {
         assert_eq!(g.node.raft.raft_log.last_index(), before + 1);
         assert_eq!(g.pending.values().next().unwrap().1.revoke, [2]);
         assert_eq!(g.state.read().unwrap().read(&keep_alive(2)), Err(missing()));
+        let deadline = state.read().unwrap().leases[&1].deadline_ms();
+        assert_eq!(g.expirations.as_slice(), &[Reverse((deadline, 1))]);
+        assert!(state.read().unwrap().leases[&2].is_expiring());
+
+        // Interleave a renewal after the read check but before the write fence.
+        wait_for_expiry(1).await;
+        g.expirations.push(Reverse((deadline, 1)));
+        let candidates = g.expiration_candidates(deadline);
+        assert_eq!(candidates, [1]);
+        state.read().unwrap().read(&keep_alive(1)).unwrap();
+        assert!(g.mark_expired(candidates, deadline).is_empty());
+        let renewed = state.read().unwrap().leases[&1].deadline_ms();
+        assert!(renewed > deadline);
+        assert_eq!(g.expirations.as_slice(), &[Reverse((renewed, 1))]);
+        assert!(!state.read().unwrap().leases[&1].is_expiring());
         let (tx, rx) = oneshot::channel();
         g.request(&e, keep_alive(1), tx);
         assert_eq!(g.node.raft.raft_log.last_index(), before + 1);

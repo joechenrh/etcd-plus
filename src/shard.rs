@@ -66,7 +66,7 @@ impl Clone for Lease {
     fn clone(&self) -> Self {
         Self {
             ttl: self.ttl,
-            deadline: AtomicI64::new(self.deadline.load(Ordering::Relaxed)),
+            deadline: AtomicI64::new(self.deadline_ms()),
             expiring: AtomicBool::new(self.is_expiring()),
             keys: self.keys.clone(),
         }
@@ -108,8 +108,12 @@ impl Lease {
             .fetch_max(now() + self.ttl * 1000, Ordering::Relaxed);
     }
 
+    pub fn deadline_ms(&self) -> i64 {
+        self.deadline.load(Ordering::Relaxed)
+    }
+
     pub fn remaining(&self) -> i64 {
-        (self.deadline.load(Ordering::Relaxed) - now() + 999).max(0) / 1000
+        (self.deadline_ms() - now() + 999).max(0) / 1000
     }
 }
 
@@ -787,36 +791,40 @@ impl Shard {
             .chain(self.buckets.values().flat_map(|b| b.hot()))
     }
 
-    fn select(&self, k: &[u8], end: &[u8], r: i64) -> Vec<KeyValue> {
-        if let Some((ks, s)) = split(k).filter(|_| !crate::multiraft::spans_multiple_shards(k, end))
+    fn scoped_histories<'a>(
+        &'a self,
+        key: &'a [u8],
+        end: &'a [u8],
+    ) -> Option<impl Iterator<Item = &'a History>> {
+        let (keys, suffix) = if let Some((ks, suffix)) =
+            split(key).filter(|_| !crate::multiraft::spans_multiple_shards(key, end))
         {
-            let Some(b) = self.buckets.get(ks) else {
-                return vec![];
-            };
-            b.last_access.store(now(), Ordering::Relaxed);
-            let start = b.hot().partition_point(|h| h.suffix.as_slice() < s);
-            return b.hot()[start..]
-                .iter()
-                .take_while(|h| {
-                    if end.is_empty() {
-                        h.suffix == s
-                    } else {
-                        h.versions
-                            .first()
-                            .is_none_or(|e| matches(&e.kv.as_ref().unwrap().key, k, end))
-                    }
-                })
-                .filter_map(|h| h.get(r).cloned())
-                .collect();
-        }
-        if end.is_empty() {
-            return self
-                .other
-                .get(k)
-                .and_then(|h| h.get(r))
-                .cloned()
-                .into_iter()
-                .collect();
+            let keys = self.buckets.get(ks).map_or(&[][..], |b| {
+                b.last_access.store(now(), Ordering::Relaxed);
+                b.hot()
+            });
+            let start = keys.partition_point(|h| h.suffix.as_slice() < suffix);
+            (&keys[start..], suffix)
+        } else if end.is_empty() {
+            let h = self.other.get(key);
+            (h.map_or(&[][..], std::slice::from_ref), &[][..])
+        } else {
+            return None;
+        };
+        Some(keys.iter().take_while(move |h| {
+            if end.is_empty() {
+                h.suffix == suffix
+            } else {
+                h.versions
+                    .first()
+                    .is_none_or(|e| matches(&e.kv.as_ref().unwrap().key, key, end))
+            }
+        }))
+    }
+
+    fn select(&self, k: &[u8], end: &[u8], r: i64) -> Vec<KeyValue> {
+        if let Some(histories) = self.scoped_histories(k, end) {
+            return histories.filter_map(|h| h.get(r).cloned()).collect();
         }
         let mut v: Vec<_> = self
             .all()
@@ -1254,12 +1262,19 @@ impl Shard {
         Ok(result)
     }
 
-    fn events(&self, start: i64) -> Vec<Arc<Event>> {
-        let mut v: Vec<_> = self
-            .all()
-            .flat_map(|h| &h.versions)
-            .filter(|e| e.kv.as_ref().unwrap().mod_revision >= start)
-            .collect();
+    fn events(&self, start: i64, key: &[u8], end: &[u8]) -> Vec<Arc<Event>> {
+        let since = |h: &History| {
+            h.versions
+                .partition_point(|e| e.kv.as_ref().unwrap().mod_revision < start)
+        };
+        let mut v: Vec<_> = if let Some(histories) = self.scoped_histories(key, end) {
+            histories.flat_map(|h| &h.versions[since(h)..]).collect()
+        } else {
+            self.all()
+                .flat_map(|h| &h.versions[since(h)..])
+                .filter(|e| matches(&e.kv.as_ref().unwrap().key, key, end))
+                .collect()
+        };
         v.sort_by_key(|e| (e.kv.as_ref().unwrap().mod_revision, e.order));
         v.into_iter().map(|v| v.event.clone()).collect()
     }
@@ -1285,7 +1300,7 @@ impl Shard {
         let p = index(&req);
         let w = Watch { req, tx };
         if w.req.start_revision > 0 {
-            let events = self.events(w.req.start_revision);
+            let events = self.events(w.req.start_revision, &w.req.key, &w.req.range_end);
             for batch in events.chunk_by(|a, b| {
                 a.kv.as_ref().unwrap().mod_revision == b.kv.as_ref().unwrap().mod_revision
             }) {
@@ -1506,7 +1521,7 @@ fn rollback_and_snapshot() {
     };
     assert!(s.apply(&c, true, &mut vec![]).is_err());
     assert_eq!(s.rev, 1);
-    assert!(s.events(0).is_empty());
+    assert!(s.events(0, &[], &[0]).is_empty());
     c.op = Some(put(0));
     s.apply(&c, true, &mut vec![]).unwrap();
     let captured = s.capture();
@@ -1577,6 +1592,44 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn replay_limits_history_to_the_watch_range() {
+        let mut s = Shard::new(100);
+        s.apply(&put(b"/keyspaces/tidb/2/x", 0), false, &mut vec![])
+            .unwrap();
+        let (ks, version, bytes) = s.collect_evictable(0, 1, 4096).pop().unwrap();
+        let stub = ColdStub {
+            object_key: "pack".into(),
+            offset: 0,
+            len: bytes.len() as u32,
+            crc32: crc32fast::hash(&bytes),
+        };
+        assert_eq!(s.commit_evictions(vec![(ks, version, stub.clone())], 0), 1);
+
+        let a = b"/keyspaces/tidb/1/a";
+        let b = b"/keyspaces/tidb/1/b";
+        let c = b"/keyspaces/tidb/1/c";
+        for key in [a.as_slice(), b, c, b"other", a, b] {
+            s.apply(&put(key, 0), false, &mut vec![]).unwrap();
+        }
+        let replay = |key: &[u8], end: &[u8]| {
+            s.events(4, key, end)
+                .into_iter()
+                .map(|e| {
+                    let kv = e.kv.as_ref().unwrap();
+                    (kv.mod_revision, kv.key.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            replay(a, c),
+            [(4, b.to_vec()), (7, a.to_vec()), (8, b.to_vec())]
+        );
+        assert_eq!(replay(b, &[]), [(4, b.to_vec()), (8, b.to_vec())]);
+        assert_eq!(replay(b"other", &[]), [(6, b"other".to_vec())]);
+        assert!(s.is_cold("2", &stub));
     }
 
     #[test]
@@ -1720,7 +1773,7 @@ mod tests {
             let result = s.apply(&txn, false, &mut vec![]);
             if revision > 0 {
                 assert_eq!(result, Err(future()));
-                assert!(s.events(0).is_empty());
+                assert!(s.events(0, &[], &[0]).is_empty());
             } else {
                 assert_eq!(result, Ok(vec![]));
                 assert_eq!(s.rev, 2);
@@ -1765,7 +1818,7 @@ mod tests {
                 second.events.unwrap().encoded()
             ));
         }
-        let event = s.events(s.rev).pop().unwrap();
+        let event = s.events(s.rev, b"x", &[]).pop().unwrap();
         assert!(event.prev_kv.is_some());
         for watch_id in 1..=4 {
             let mut expected = (*event).clone();
