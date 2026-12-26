@@ -213,7 +213,7 @@ struct Watches<'a> {
 impl Drop for Watches<'_> {
     fn drop(&mut self) {
         metrics::WATCHES.fetch_sub(1, Relaxed);
-        self.e.watch_cancel(&self.active_shards(), &self.tx, -1);
+        self.e.watch_cancel(&self.active_shards(), &self.tx, None);
     }
 }
 
@@ -244,7 +244,7 @@ impl Watches<'_> {
             };
             if let Some(c) = q.cancel_request {
                 if let Some(shards) = self.watches.remove(&c.watch_id) {
-                    self.e.watch_cancel(&shards, &self.tx, c.watch_id);
+                    self.e.watch_cancel(&shards, &self.tx, Some(c.watch_id));
                 }
                 r.watch_id = c.watch_id;
                 r.canceled = true
@@ -371,7 +371,7 @@ pub async fn serve(listener: TcpListener, e: Arc<Engine>, tls: crate::tls::Tls) 
 #[tokio::test]
 async fn dropping_watch_skips_unrelated_shard() {
     let dir = tempfile::tempdir().unwrap();
-    let e = crate::multiraft::tests::watch_engine(dir.path()).await;
+    let e = crate::multiraft::tests::watch_engine(dir.path(), 2).await;
     let (tx, mut rx) = Sink::channel();
     metrics::WATCHES.fetch_add(1, Relaxed);
     let mut watches = Watches {

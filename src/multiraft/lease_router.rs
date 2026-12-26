@@ -94,20 +94,6 @@ impl LeaseDirectory {
         Ok(LeaseGrantRequest { id, ttl: l.ttl }.encode_to_vec())
     }
 
-    pub(super) fn finalize_claim(&self, id: i64, shard: usize, bound: bool) {
-        let mut grants = self.grants.lock().unwrap();
-        if let Some(grant) = grants
-            .get_mut(&id)
-            .filter(|g| g.claim.as_ref().is_some_and(|c| c.shard == shard))
-        {
-            if bound {
-                grants.remove(&id);
-            } else {
-                grant.claim = None;
-            }
-        }
-    }
-
     fn route(
         &self,
         id: i64,
@@ -115,10 +101,10 @@ impl LeaseDirectory {
         local: bool,
         is_local: impl Fn(usize) -> bool,
     ) -> Result<LeaseRoute, Error> {
+        let mut grants = self.grants.lock().unwrap();
         if let Some(i) = self.locate(id) {
             return Ok(LeaseRoute::Shard(i));
         }
-        let mut grants = self.grants.lock().unwrap();
         let Some(grant) = grants.get(&id) else {
             return if local {
                 Err(missing())
@@ -250,6 +236,43 @@ impl LeaseDirectory {
 }
 
 impl Engine {
+    pub(super) async fn claim_lease(&self, id: i64, shard: usize) -> (u64, Reply) {
+        let creator = LeaseDirectory::creator(id, self.cfg.id);
+        let claim = |node| self.remote(node, PacketKind::Claim, shard, id.to_be_bytes().to_vec());
+        if creator != self.cfg.id {
+            return (creator, claim(creator).await);
+        }
+        let mut result = self.leases.claim(id, shard);
+        if (id as u64) >> 48 == 0 && matches!(result, Err((status::NOT_FOUND, _))) {
+            let peers: Vec<_> = self.peers.read().unwrap().keys().copied().collect();
+            for peer in peers {
+                match claim(peer).await {
+                    Ok(data) => return (peer, Ok(data)),
+                    Err((status::NOT_FOUND, _)) => continue,
+                    Err(err) => result = Err(err),
+                }
+            }
+        }
+        (creator, result)
+    }
+
+    pub(super) fn finalize_claim(&self, id: i64, shard: usize, bound: bool) {
+        if bound && self.is_local_shard(shard) {
+            return;
+        }
+        let mut grants = self.leases.grants.lock().unwrap();
+        if let Some(grant) = grants
+            .get_mut(&id)
+            .filter(|g| g.claim.as_ref().is_some_and(|c| c.shard == shard))
+        {
+            if bound {
+                grants.remove(&id);
+            } else {
+                grant.claim = None;
+            }
+        }
+    }
+
     pub fn grant(&self, q: LeaseGrantRequest) -> Result<LeaseGrantResponse, Error> {
         let id = if q.id == 0 {
             ((self.cfg.id << 48) | (self.id() & 0xffffffffffff)) as i64
@@ -291,7 +314,7 @@ impl Engine {
                 if node != self.cfg.id {
                     peers.push(node);
                 }
-                if self.cfg.replication_factor > 0 {
+                if self.cfg.replication_factor > 0 || (id as u64) >> 48 == 0 {
                     peers.extend(
                         self.peers
                             .read()
@@ -324,7 +347,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{keep_alive, node_config, single_node};
+    use super::super::tests::{keep_alive, node_config, single_node, start_cluster};
     use super::*;
 
     #[test]
@@ -360,6 +383,102 @@ mod tests {
         age_claim();
         leases.expire_claims(|i| i == 3);
         leases.claim(7, 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_creator_routes_claim_until_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        let (e, _) = Engine::recover(Arc::new(cfg), 1).await;
+        let grant = LeaseGrantRequest { id: 7, ttl: 60 };
+        e.grant(grant.clone()).unwrap();
+        e.leases.claim(7, 0).unwrap();
+        e.finalize_claim(7, 0, true);
+        let lookup = Command {
+            lookup: Some(LeaseTimeToLiveRequest { id: 7, keys: false }),
+            ..Default::default()
+        };
+        let route = || e.leases.route(7, &lookup, true, |i| e.is_local_shard(i));
+        assert!(matches!(route(), Ok(LeaseRoute::Shard(0))));
+        let cmd = Command {
+            op: Some(leased_put()),
+            grants: vec![grant],
+            ..Default::default()
+        };
+        let mut state = e.states[0].write().unwrap();
+        state.apply(&cmd, false, &mut vec![]).unwrap();
+        e.leases.bind_on_apply(0, &state, &cmd);
+        assert_eq!(e.leases.locate(7), Some(0));
+        assert!(!e.leases.grants.lock().unwrap().contains_key(&7));
+        assert!(matches!(route(), Ok(LeaseRoute::Shard(0))));
+    }
+
+    fn leased_put() -> RequestOp {
+        RequestOp {
+            request_put: Some(PutRequest {
+                key: b"/keyspaces/tidb/1/key".into(),
+                lease: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn revoke() -> Command {
+        Command {
+            revoke: vec![7],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_failure_releases_claim_and_early_revoke_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = single_node(dir.path(), None).await;
+        e.grant(LeaseGrantRequest { id: 7, ttl: 60 }).unwrap();
+        e.quotas[0]
+            .lock()
+            .unwrap()
+            .insert(Arc::from("1"), Arc::new(Semaphore::new(0)));
+        assert_eq!(
+            e.execute(leased_put()).await.unwrap_err().0,
+            status::RESOURCE_EXHAUSTED
+        );
+        assert!(e.leases.grants.lock().unwrap()[&7].claim.is_none());
+        e.quotas[0].lock().unwrap().clear();
+        e.leases.claim(7, 0).unwrap();
+        assert_eq!(e.lease(revoke(), false).await, Err(missing()));
+        assert!(e.leases.grants.lock().unwrap()[&7].claim.is_some());
+        e.execute(leased_put()).await.unwrap();
+        e.lease(revoke(), false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_lease_across_full_mesh_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = start_cluster(dir.path(), &mut Default::default(), 1, 2, 0).await;
+        timeout(Duration::from_secs(10), async {
+            while nodes.iter().any(|e| e.leaders[0].load(Acquire) == 0) {
+                sleep(TICK).await;
+            }
+        })
+        .await
+        .unwrap();
+        nodes[0]
+            .grant(LeaseGrantRequest { id: 7, ttl: 60 })
+            .unwrap();
+        let client = &nodes[1];
+        let lookup = Command {
+            lookup: Some(LeaseTimeToLiveRequest { id: 7, keys: true }),
+            ..Default::default()
+        };
+        client.lease(lookup.clone(), false).await.unwrap();
+        client.execute(leased_put()).await.unwrap();
+        let bytes = client.lease(lookup, false).await.unwrap();
+        let ttl = LeaseTimeToLiveResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!(ttl.keys, [b"/keyspaces/tidb/1/key".to_vec()]);
+        client.lease(revoke(), false).await.unwrap();
+        assert_eq!(client.call(0, revoke(), false).await, Err(missing()));
     }
 
     #[tokio::test]

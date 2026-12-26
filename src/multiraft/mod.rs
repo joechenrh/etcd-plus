@@ -481,14 +481,15 @@ impl Engine {
         }
     }
 
-    pub fn watch_cancel(&self, shards: &[usize], tx: &Sink, id: i64) {
+    pub fn watch_cancel(&self, shards: &[usize], tx: &Sink, id: Option<i64>) {
         for &i in shards {
             self.states[i].write().unwrap().cancel(tx, id);
         }
     }
 
     pub fn watch_progress(&self, shards: &[usize]) -> i64 {
-        if let &[i] = shards {
+        let mut local = shards.iter().copied().filter(|&i| self.is_local_shard(i));
+        if let (Some(i), None) = (local.next(), local.next()) {
             let state = self.states[i].read().unwrap();
             if self.is_local_shard(i) {
                 return state.rev;
@@ -1013,13 +1014,7 @@ impl Engine {
             if self.leases.locate(id) == Some(i) {
                 continue;
             }
-            let node = LeaseDirectory::creator(id, self.cfg.id);
-            let result = if node == self.cfg.id {
-                self.leases.claim(id, i)
-            } else {
-                self.remote(node, PacketKind::Claim, i, id.to_be_bytes().to_vec())
-                    .await
-            };
+            let (node, result) = self.claim_lease(id, i).await;
             match result {
                 Ok(b) => {
                     c.grants
@@ -1034,26 +1029,23 @@ impl Engine {
         let result = self.call(i, c, false).await;
         for (id, node) in claimed {
             let local = self.is_local_shard(i);
-            if node == self.cfg.id && local {
-                continue;
-            }
-            let bound = if result.is_ok() && !is_txn {
-                true
-            } else if local {
-                self.leases.locate(id) == Some(i)
-            } else {
-                let lookup = Command {
-                    lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
-                    ..Default::default()
+            let bound =
+                if (result.is_ok() && !is_txn) || (local && self.leases.locate(id) == Some(i)) {
+                    Some(true)
+                } else {
+                    let lookup = Command {
+                        lookup: Some(LeaseTimeToLiveRequest { id, keys: false }),
+                        ..Default::default()
+                    };
+                    match self.call(i, lookup, false).await {
+                        Ok(_) => Some(true),
+                        Err((status::NOT_FOUND, _)) => Some(false),
+                        Err(_) => None,
+                    }
                 };
-                match self.call(i, lookup, false).await {
-                    Ok(_) => true,
-                    Err((status::NOT_FOUND, _)) => false,
-                    Err(_) => continue,
-                }
-            };
+            let Some(bound) = bound else { continue };
             if node == self.cfg.id {
-                self.leases.finalize_claim(id, i, bound);
+                self.finalize_claim(id, i, bound);
             } else {
                 let mut data = id.to_be_bytes().to_vec();
                 data.push(u8::from(bound));
@@ -1942,7 +1934,6 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 break;
             }
         }
-        let mut revokes: HashMap<usize, (Vec<i64>, Vec<Response>)> = HashMap::new();
         for (i, msg) in batch {
             let slot = if let Some(&slot) = slots.get(&i) {
                 slot
@@ -1995,31 +1986,8 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 Input::Raft(m) => {
                     g.step(&e, *m);
                 }
-                Input::Call(c, tx) if g.leader() && !c.revoke.is_empty() => {
-                    let (ids, waiters) = revokes.entry(slot).or_default();
-                    ids.extend(c.revoke);
-                    waiters.push(tx)
-                }
                 Input::Call(c, tx) => g.request(&e, *c, tx),
             }
-        }
-        for (slot, (revoke, waiters)) in revokes {
-            let (tx, rx) = oneshot::channel();
-            groups[slot].request(
-                &e,
-                Command {
-                    revoke,
-                    ..Default::default()
-                },
-                tx,
-            );
-            tokio::spawn(async move {
-                if let Ok(r) = rx.await {
-                    for tx in waiters {
-                        let _ = tx.send(r.clone());
-                    }
-                }
-            });
         }
         flush(&e, &mut groups).await;
         if e.cfg.replication_factor > 0 {
@@ -2074,9 +2042,9 @@ pub(crate) mod tests {
         e.states[i].read().unwrap()
     }
 
-    pub(crate) async fn watch_engine(dir: &std::path::Path) -> Arc<Engine> {
+    pub(crate) async fn watch_engine(dir: &std::path::Path, shards: usize) -> Arc<Engine> {
         let mut cfg = node_config(dir, "127.0.0.1:1".into());
-        cfg.shards = 2;
+        cfg.shards = shards;
         let e = Engine::recover(Arc::new(cfg), 1).await.0;
         e.states[0].write().unwrap().rev = 9;
         e.states[1].write().unwrap().rev = 4;
@@ -2086,7 +2054,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn watch_progress_uses_single_shard_or_shard_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let e = watch_engine(dir.path()).await;
+        let e = watch_engine(dir.path(), 3).await;
+        e.local[2].store(false, Ordering::Relaxed);
+        assert_eq!(e.watch_progress(&[2, 1]), 4);
         assert_eq!(e.watch_progress(&[1]), 4);
         assert_eq!(e.watch_progress(&[0, 1]), 9);
         assert_eq!(e.watch_progress(&[]), 9);

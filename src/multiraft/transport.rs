@@ -324,7 +324,7 @@ async fn reader(e: Arc<Engine>, peer: u64, s: tokio::io::ReadHalf<Socket>) -> io
                 e.leases.claim(i64::from_be_bytes(b.try_into().unwrap()), i)
             } else if kind == Ok(PacketKind::FinalizeClaim) && b.len() == 9 && b[8] <= 1 {
                 let lease = i64::from_be_bytes(b[..8].try_into().unwrap());
-                e.leases.finalize_claim(lease, i, b[8] == 1);
+                e.finalize_claim(lease, i, b[8] == 1);
                 Ok(vec![])
             } else if let Ok(c) = Command::decode(b) {
                 match kind {

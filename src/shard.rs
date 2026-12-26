@@ -1285,6 +1285,8 @@ impl Shard {
             for id in &c.revoke {
                 if let Some(l) = Arc::make_mut(&mut self.leases).remove(id) {
                     keys.extend(l.keys);
+                } else if need_reply && c.revoke.len() == 1 {
+                    return Err(missing());
                 }
             }
             keys.sort_unstable();
@@ -1475,9 +1477,11 @@ impl Shard {
         }
     }
 
-    pub fn cancel(&mut self, tx: &Sink, id: i64) {
+    pub fn cancel(&mut self, tx: &Sink, id: Option<i64>) {
         self.hub.prefixes.retain(|_, v| {
-            v.retain(|w| !w.tx.tx.same_channel(&tx.tx) || (id >= 0 && w.req.watch_id != id));
+            v.retain(|w| {
+                !w.tx.tx.same_channel(&tx.tx) || id.is_some_and(|id| w.req.watch_id != id)
+            });
             !v.is_empty()
         });
         self.hub.lengths = self.hub.prefixes.keys().map(Vec::len).collect()
@@ -2261,6 +2265,33 @@ mod tests {
                 assert_eq!(s.rev, 2);
             }
         }
+    }
+
+    #[test]
+    fn negative_watch_id_cancels_only_that_watch() {
+        let mut s = Shard::new(1);
+        let (tx, mut rx) = Sink::channel();
+        for watch_id in [-1, 2] {
+            s.watch(
+                WatchCreateRequest {
+                    key: b"x".into(),
+                    watch_id,
+                    ..Default::default()
+                },
+                tx.clone(),
+                true,
+                false,
+            );
+            assert!(rx.try_recv().unwrap().response.created);
+        }
+        s.cancel(&tx, Some(-1));
+        let mut dispatches = vec![];
+        s.apply(&put(b"x", 0), false, &mut dispatches).unwrap();
+        for dispatch in dispatches {
+            dispatch.send();
+        }
+        assert_eq!(rx.try_recv().unwrap().response.watch_id, 2);
+        assert!(rx.is_empty());
     }
 
     #[test]
