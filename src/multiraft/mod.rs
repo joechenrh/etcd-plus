@@ -342,8 +342,8 @@ pub struct Engine {
     uploads: Vec<Arc<Upload>>,
     rehydrating: Flights,
     rehydrate_limit: Arc<Semaphore>,
-    pub cfg: Arc<Config>,
-    pub states: Vec<Arc<RwLock<Shard>>>,
+    cfg: Arc<Config>,
+    states: Vec<Arc<RwLock<Shard>>>,
     local: Vec<AtomicBool>,
     workers: Vec<Tx<(usize, Input)>>,
     disk: Tx<Write>,
@@ -359,6 +359,71 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn shard_count(&self) -> usize {
+        self.states.len()
+    }
+
+    pub async fn watch_create(
+        &self,
+        req: WatchCreateRequest,
+        tx: Sink,
+    ) -> Result<Vec<usize>, Error> {
+        let cross = req.key.starts_with(ROOT)
+            && spans_multiple_shards(&req.key, &req.range_end)
+            && self.shard_count() > 1;
+        if cross {
+            let mut states: Vec<_> = self.states.iter().map(|s| s.write().unwrap()).collect();
+            if self.cfg.replication_factor > 0 && (0..states.len()).any(|i| !self.is_local_shard(i))
+            {
+                return Err((
+                    status::UNIMPLEMENTED,
+                    "cross-shard watch requires full replication".into(),
+                ));
+            }
+            if req.start_revision != 0 {
+                let i = shard_for_key(&req.key, states.len());
+                states[i].watch(req, tx, true, true);
+                return Ok(vec![]);
+            }
+            for (i, state) in states.iter_mut().enumerate() {
+                state.watch(req.clone(), tx.clone(), i == 0, true);
+            }
+            return Ok((0..states.len()).collect());
+        }
+
+        let i = shard_for_key(&req.key, self.shard_count());
+        loop {
+            {
+                let mut state = self.states[i].write().unwrap();
+                if !self.is_local_shard(i) {
+                    return Err((status::UNAVAILABLE, "shard not hosted on this node".into()));
+                }
+                if state.cold_targets_for_watch(&req).is_empty() {
+                    return Ok(if state.watch(req, tx, true, false) {
+                        vec![i]
+                    } else {
+                        vec![]
+                    });
+                }
+            }
+            self.ensure_hot_for_watch(i, &req).await?;
+        }
+    }
+
+    pub fn watch_cancel(&self, shards: &[usize], tx: &Sink, id: i64) {
+        for &i in shards {
+            self.states[i].write().unwrap().cancel(tx, id);
+        }
+    }
+
+    pub fn watch_progress(&self, shards: &[usize]) -> i64 {
+        shards
+            .iter()
+            .map(|&i| self.states[i].read().unwrap().rev)
+            .min()
+            .unwrap_or_else(|| self.states[0].read().unwrap().rev)
+    }
+
     pub fn leader_count(&self) -> usize {
         self.leaders
             .iter()
@@ -1428,14 +1493,7 @@ impl Group {
                     }
                 }
                 let hot = e.ensure_hot_for_command(self.id as usize, &c);
-                let handle = tokio::runtime::Handle::current();
-                let result =
-                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                        tokio::task::block_in_place(|| handle.block_on(hot))
-                    } else {
-                        hot.await
-                    };
-                if let Err((_, err)) = result {
+                if let Err((_, err)) = hot.await {
                     eprintln!("retrying committed entry after cold read failed: {err}");
                     sleep(Duration::from_secs(1)).await;
                 }
@@ -1819,7 +1877,10 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 let mut state = g.state.write().unwrap();
                 e.leases.unbind_shard(i);
                 e.lease_states[i].lease_until_ns.store(0, Release);
-                *state = state.replacement();
+                state.cancel_all_watches();
+                let (replacement, dropped_cold) = state.replacement();
+                *state = replacement;
+                metrics::COLD_KEYSPACES.fetch_sub(dropped_cold, Ordering::Relaxed);
                 e.lease_states[i].set_applied(0);
                 drop(state);
                 retired.insert(i, g.seq);
@@ -1839,6 +1900,10 @@ use crate::s3::mock_s3;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn lock_shard(e: &Engine, i: usize) -> std::sync::RwLockReadGuard<'_, Shard> {
+        e.states[i].read().unwrap()
+    }
 
     pub(crate) async fn watch_engine(dir: &std::path::Path) -> Arc<Engine> {
         let mut cfg = node_config(dir, "127.0.0.1:1".into());

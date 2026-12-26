@@ -1,7 +1,4 @@
-#[allow(dead_code)]
-#[path = "../src/pb.rs"]
-mod pb;
-use pb::*;
+use etcd_plus::pb::*;
 use prost::Message;
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
 use std::{

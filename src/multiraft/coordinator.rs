@@ -418,6 +418,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sparse_watch_requires_local_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        cfg.id = 2;
+        cfg.shards = 2;
+        cfg.replication_factor = 1;
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (tx, mut rx) = Sink::channel();
+        let req = WatchCreateRequest {
+            key: b"/keyspaces/tidb/17/value".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            e.watch_create(req, tx.clone()).await.unwrap_err().0,
+            status::UNAVAILABLE
+        );
+        let cross = WatchCreateRequest {
+            key: ROOT.to_vec(),
+            range_end: vec![0],
+            ..Default::default()
+        };
+        assert_eq!(
+            e.watch_create(cross, tx).await.unwrap_err().0,
+            status::UNIMPLEMENTED
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn sparse_rebalance_reconciles_interrupted_move() {
         let dir = tempfile::tempdir().unwrap();
         let nodes = start_cluster(dir.path(), &mut Default::default(), 16, 6, 3).await;
@@ -470,7 +500,7 @@ mod tests {
         .unwrap();
         let get = RequestOp {
             request_range: Some(RangeRequest {
-                key,
+                key: key.clone(),
                 serializable: true,
                 ..Default::default()
             }),
@@ -483,7 +513,30 @@ mod tests {
                 [42]
             );
         }
+        let (tx, mut rx) = Sink::channel();
+        let req = WatchCreateRequest {
+            key,
+            watch_id: 42,
+            ..Default::default()
+        };
+        let retiring = &nodes[leader as usize - 1];
+        assert_eq!(retiring.watch_create(req, tx).await.unwrap(), [1]);
+        let decode = |delivery: Delivery| {
+            let mut buf = bytes::BytesMut::new();
+            delivery.encode_into(&mut buf);
+            WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap()
+        };
+        assert!(decode(rx.try_recv().unwrap()).created);
         admin.rebalance(1, leader, 5).await.unwrap();
+        let canceled = decode(
+            timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(canceled.canceled);
+        assert_eq!(canceled.watch_id, 42);
+        assert_eq!(canceled.cancel_reason, "shard relocated");
         assert!(!nodes[leader as usize - 1].is_local_shard(1));
         assert!(nodes[4].is_local_shard(1));
         admin.rebalance(1, 5, follower).await.unwrap();

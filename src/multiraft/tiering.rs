@@ -127,7 +127,7 @@ impl Engine {
         self.ensure_hot(i, |s| s.cold_targets_for_command(c)).await
     }
 
-    pub async fn ensure_hot_for_watch(
+    pub(super) async fn ensure_hot_for_watch(
         &self,
         i: usize,
         w: &WatchCreateRequest,
@@ -586,10 +586,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(metrics::COLD_KEYSPACES.load(Ordering::Relaxed), 1);
-        e.states[0]
-            .write()
-            .unwrap()
-            .restore(Image::decode(data.as_slice()).unwrap());
+        e.leases.replace_shard_leases(
+            0,
+            &mut e.states[0].write().unwrap(),
+            Image::decode(data.as_slice()).unwrap(),
+        );
         assert_eq!(metrics::COLD_KEYSPACES.load(Ordering::Relaxed), 0);
         let restored = e.export(0).await.unwrap();
         assert_eq!(

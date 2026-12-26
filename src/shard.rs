@@ -1371,7 +1371,7 @@ impl Shard {
         events.into_iter().map(|(_, e)| e).collect()
     }
 
-    pub fn watch(&mut self, req: WatchCreateRequest, tx: Sink, first: bool, cross: bool) {
+    pub fn watch(&mut self, req: WatchCreateRequest, tx: Sink, first: bool, cross: bool) -> bool {
         let mut res = WatchResponse {
             header: header(self.rev),
             watch_id: req.watch_id,
@@ -1387,7 +1387,7 @@ impl Shard {
             res.canceled = true;
             res.compact_revision = floor.max(1);
             tx.send(res);
-            return;
+            return false;
         }
         let p = index(&req);
         let w = Watch { req, tx };
@@ -1404,13 +1404,30 @@ impl Shard {
                 if let Some(events) = w.matching_events(batch) {
                     let revision = batch[0].kv.as_ref().unwrap().mod_revision;
                     if !w.tx.deliver(w.delivery(revision, events)) {
-                        return;
+                        return false;
                     }
                 }
             }
         }
         self.hub.lengths.insert(p.len());
-        self.hub.prefixes.entry(p).or_default().push(w)
+        self.hub.prefixes.entry(p).or_default().push(w);
+        true
+    }
+
+    pub fn cancel_all_watches(&mut self) {
+        for w in std::mem::take(&mut self.hub)
+            .prefixes
+            .into_values()
+            .flatten()
+        {
+            w.tx.send(WatchResponse {
+                watch_id: w.req.watch_id,
+                header: header(self.rev),
+                canceled: true,
+                cancel_reason: "shard relocated".into(),
+                ..Default::default()
+            });
+        }
     }
 
     pub fn cancel(&mut self, tx: &Sink, id: i64) {
@@ -1438,7 +1455,7 @@ impl Shard {
         }
     }
 
-    pub fn replacement(&self) -> Self {
+    pub fn replacement(&self) -> (Self, u64) {
         let mut s = Self::new(self.retain);
         // Captures of the previous state can still be reading its packs.
         s.eviction_guard = self.eviction_guard.clone();
@@ -1450,18 +1467,16 @@ impl Shard {
             .max()
             .unwrap_or(self.version_base)
             + 1;
-        crate::metrics::COLD_KEYSPACES.fetch_sub(
-            self.buckets
-                .values()
-                .filter(|b| matches!(b.state, BucketState::Cold(_)))
-                .count() as u64,
-            Ordering::Relaxed,
-        );
-        s
+        let dropped_cold = self
+            .buckets
+            .values()
+            .filter(|b| matches!(b.state, BucketState::Cold(_)))
+            .count() as u64;
+        (s, dropped_cold)
     }
 
-    pub fn restore(&mut self, img: Image) {
-        let mut s = self.replacement();
+    pub fn restore(&mut self, img: Image) -> u64 {
+        let (mut s, dropped_cold) = self.replacement();
         s.topology = img
             .internal
             .get(TOPOLOGY_KEY)
@@ -1515,9 +1530,10 @@ impl Shard {
         {
             let mut req = w.req;
             req.start_revision = req.start_revision.max(self.rev + 1);
-            s.watch(req, w.tx, false, false)
+            s.watch(req, w.tx, false, false);
         }
-        *self = s
+        *self = s;
+        dropped_cold
     }
 }
 

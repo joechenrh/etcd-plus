@@ -208,7 +208,8 @@ impl LeaseDirectory {
         for id in state.leases.keys() {
             bound.remove(id);
         }
-        state.restore(image);
+        let dropped_cold = state.restore(image);
+        metrics::COLD_KEYSPACES.fetch_sub(dropped_cold, Ordering::Relaxed);
         for id in state.leases.keys() {
             grants.remove(id);
         }

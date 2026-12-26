@@ -1,10 +1,14 @@
 use crate::metrics;
-use crate::{multiraft::*, pb::*, shard::*};
+use crate::{
+    multiraft::{Engine, MemberChange},
+    pb::*,
+    shard::{header, invalid, status, Command, Error, Sink},
+};
 use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, HeaderValue, Response};
 use prost::Message;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 use tokio::net::TcpListener;
 fn decode<T: Message + Default>(data: Bytes) -> Result<T, Error> {
@@ -196,7 +200,7 @@ struct Watches<'a> {
     e: &'a Engine,
     tx: Sink,
     id: i64,
-    shards: BTreeSet<usize>,
+    shards: Vec<usize>,
 }
 
 impl Drop for Watches<'_> {
@@ -208,9 +212,7 @@ impl Drop for Watches<'_> {
 
 impl Watches<'_> {
     fn cancel(&self, id: i64) {
-        for &i in &self.shards {
-            self.e.states[i].write().unwrap().cancel(&self.tx, id);
-        }
+        self.e.watch_cancel(&self.shards, &self.tx, id);
     }
 
     async fn handle(&mut self, q: WatchRequest) -> Result<(), Error> {
@@ -219,33 +221,14 @@ impl Watches<'_> {
                 self.id += 1;
                 w.watch_id = self.id
             }
-            let cross = w.key.starts_with(ROOT)
-                && spans_multiple_shards(&w.key, &w.range_end)
-                && self.e.states.len() > 1;
-            if cross && w.start_revision == 0 {
-                let mut states: Vec<_> = self.e.states.iter().map(|s| s.write().unwrap()).collect();
-                for (i, s) in states.iter_mut().enumerate() {
-                    self.shards.insert(i);
-                    s.watch(w.clone(), self.tx.clone(), i == 0, true)
-                }
-            } else {
-                let i = shard_for_key(&w.key, self.e.states.len());
-                loop {
-                    if w.start_revision > 0 {
-                        self.e.ensure_hot_for_watch(i, &w).await?;
-                    }
-                    let mut state = self.e.states[i].write().unwrap();
-                    if state.cold_targets_for_watch(&w).is_empty() {
-                        self.shards.insert(i);
-                        state.watch(w, self.tx.clone(), true, cross);
-                        break;
-                    }
-                }
-            }
+            self.shards
+                .extend(self.e.watch_create(w, self.tx.clone()).await?);
+            self.shards.sort_unstable();
+            self.shards.dedup();
         } else {
             let mut r = WatchResponse {
                 watch_id: -1,
-                header: header(self.e.states[0].read().unwrap().rev),
+                header: header(self.e.watch_progress(&self.shards)),
                 ..Default::default()
             };
             if let Some(c) = q.cancel_request {
@@ -274,7 +257,7 @@ async fn run(
             e,
             tx,
             id: 0,
-            shards: BTreeSet::new(),
+            shards: Vec::new(),
         };
         let stream = async {
             loop {
@@ -319,13 +302,14 @@ async fn run(
     Ok(())
 }
 
-pub async fn serve(listener: TcpListener, e: Arc<Engine>) {
+pub async fn serve(listener: TcpListener, e: Arc<Engine>, tls: crate::tls::Tls) {
     loop {
         let (socket, _) = listener.accept().await.unwrap();
 
         let e = e.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            let Ok(socket) = e.cfg.client_tls.accept(socket).await else {
+            let Ok(socket) = tls.accept(socket).await else {
                 return;
             };
             let Ok(mut conn) = h2::server::Builder::new()
@@ -381,10 +365,10 @@ async fn dropping_watch_skips_unrelated_shard() {
         e: &e,
         tx,
         id: 0,
-        shards: BTreeSet::new(),
+        shards: Vec::new(),
     };
     let key = b"/keyspaces/tidb/a/key";
-    let i = shard_for_key(key, e.states.len());
+    let i = crate::shard::shard_for_key(key, e.shard_count());
     watches
         .handle(WatchRequest {
             create_request: Some(WatchCreateRequest {
@@ -399,7 +383,7 @@ async fn dropping_watch_skips_unrelated_shard() {
     assert!(!rx.is_closed());
 
     std::thread::scope(|scope| {
-        let guard = e.states[1 - i].read().unwrap();
+        let guard = crate::multiraft::tests::lock_shard(&e, 1 - i);
         let (done, finished) = std::sync::mpsc::channel();
         scope.spawn(move || {
             drop(watches);
