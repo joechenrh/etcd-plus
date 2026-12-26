@@ -2074,6 +2074,7 @@ impl Group {
     }
 
     fn invalidate(&mut self, e: &Engine) {
+        self.expirations = BinaryHeap::new();
         self.invalidate_quorum(e);
         self.pending.retain(|_, (_, c, _)| !c.renew);
         for l in self.state.write().unwrap().leases.values() {
@@ -2513,7 +2514,9 @@ impl Group {
                 let mut bound = e.bound.write().unwrap();
                 for grant in &c.grants {
                     if let Some(l) = state.leases.get(&grant.id) {
-                        self.expirations.push(Reverse((l.deadline_ms(), grant.id)));
+                        if self.leader() {
+                            self.expirations.push(Reverse((l.deadline_ms(), grant.id)));
+                        }
                         bound.insert(grant.id, self.id as usize);
                         g.remove(&grant.id);
                     } else if let Some(reservation) = g.get_mut(&grant.id) {
@@ -2639,7 +2642,7 @@ impl Group {
                 bound.remove(id);
             }
             state.restore(image);
-            self.expirations.clear();
+            self.expirations = BinaryHeap::new();
             for id in state.leases.keys() {
                 grants.remove(id);
             }
@@ -3745,8 +3748,29 @@ pub(crate) mod tests {
             membership: e.memberships.read().unwrap()[0].clone(),
         };
         for id in [1, 2] {
-            Arc::make_mut(&mut g.state.write().unwrap().leases).insert(id, Lease::new(1));
+            let grant = Command {
+                grants: vec![LeaseGrantRequest { id, ttl: 1 }],
+                op: Some(RequestOp {
+                    request_put: Some(PutRequest {
+                        key: vec![id as u8],
+                        lease: id,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            g.apply(
+                &e,
+                vec![Entry {
+                    index: id as u64,
+                    data: grant.encode_to_vec(),
+                    ..Default::default()
+                }],
+            )
+            .await;
         }
+        assert!(g.expirations.is_empty());
         let state = g.state.clone();
         let wait_for_expiry = async |id| {
             while state.read().unwrap().leases[&id].remaining() > 0 {
@@ -3789,6 +3813,7 @@ pub(crate) mod tests {
         assert_eq!(g.node.raft.raft_log.last_index(), before + 1);
         g.node.raft.become_follower(g.term + 1, 0);
         g.invalidate(&e);
+        assert_eq!(g.expirations.capacity(), 0);
         assert!(rx.await.is_err());
         assert!(!g.state.read().unwrap().leases[&2].is_expiring());
         fs::remove_dir_all(dir).unwrap();

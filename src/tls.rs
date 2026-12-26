@@ -6,8 +6,9 @@ use rustls::{
 use std::{
     fs::File,
     io::{self, BufReader},
+    os::unix::fs::MetadataExt,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -26,27 +27,48 @@ struct Credentials {
     ca: String,
 }
 
+type Stamp = (SystemTime, u64, u64);
+
+fn stamp(path: &str) -> io::Result<Stamp> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.modified()?, meta.len(), meta.ino()))
+}
+
 #[derive(Clone)]
 struct Epoch {
-    modified: [Option<SystemTime>; 3],
+    pair: [Stamp; 2],
+    ca_stamp: Option<Stamp>,
     server: Arc<ServerConfig>,
     connector: Option<TlsConnector>,
 }
 
 impl Credentials {
-    fn modified(&self) -> io::Result<[Option<SystemTime>; 3]> {
-        Ok([
-            Some(std::fs::metadata(&self.cert)?.modified()?),
-            Some(std::fs::metadata(&self.key)?.modified()?),
-            if self.ca.is_empty() {
-                None
-            } else {
-                Some(std::fs::metadata(&self.ca)?.modified()?)
-            },
-        ])
+    fn ca_stamp(&self) -> io::Result<Option<Stamp>> {
+        (!self.ca.is_empty()).then(|| stamp(&self.ca)).transpose()
     }
 
-    fn build(&self, modified: [Option<SystemTime>; 3]) -> io::Result<Epoch> {
+    fn pair(&self) -> io::Result<[Stamp; 2]> {
+        Ok([stamp(&self.cert)?, stamp(&self.key)?])
+    }
+
+    fn refresh(&self, epoch: &mut Epoch) -> io::Result<()> {
+        let ca = self.ca_stamp()?;
+        let pair = match self.pair() {
+            Err(e) if ca == epoch.ca_stamp && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        if ca != epoch.ca_stamp {
+            *epoch = self.build(pair, ca)?;
+        } else if pair != epoch.pair {
+            // Keep serving the last matching pair during a partial rotation.
+            if let Ok(next) = self.build(pair, ca) {
+                *epoch = next;
+            }
+        }
+        Ok(())
+    }
+
+    fn build(&self, pair_stamp: [Stamp; 2], ca_stamp: Option<Stamp>) -> io::Result<Epoch> {
         let Self {
             prefix,
             cert,
@@ -95,32 +117,44 @@ impl Credentials {
             None
         };
         Ok(Epoch {
-            modified,
+            pair: pair_stamp,
+            ca_stamp,
             server: Arc::new(server),
             connector,
         })
     }
 }
 
+struct ReloadState {
+    epoch: Epoch,
+    checked: Instant,
+    error: Option<Arc<io::Error>>,
+}
+
 struct Reloadable {
     files: Credentials,
-    epoch: Mutex<Epoch>,
+    state: Mutex<ReloadState>,
 }
 
 impl Reloadable {
+    const INTERVAL: Duration = Duration::from_secs(1);
+
     fn current(&self) -> io::Result<Epoch> {
-        let mut epoch = self.epoch.lock().unwrap();
-        let modified = self.files.modified()?;
-        if modified != epoch.modified {
-            // Each valid rotation replaces both session caches. A partial key pair
-            // can keep serving the previous epoch only while trust roots are unchanged.
-            match self.files.build(modified) {
-                Ok(next) => *epoch = next,
-                Err(e) if modified[2] != epoch.modified[2] => return Err(e),
-                Err(_) => {}
-            }
+        let mut state = self.state.lock().unwrap();
+        if state.checked.elapsed() >= Self::INTERVAL {
+            state.checked = Instant::now();
+            // Cache failures too so throttling never bypasses a failed CA check.
+            state.error = self.files.refresh(&mut state.epoch).err().map(Arc::new);
         }
-        Ok(epoch.clone())
+        if let Some(e) = &state.error {
+            return Err(io::Error::new(e.kind(), e.clone()));
+        }
+        Ok(state.epoch.clone())
+    }
+
+    #[cfg(test)]
+    fn force_recheck(&self) {
+        self.state.lock().unwrap().checked -= Self::INTERVAL;
     }
 }
 
@@ -140,9 +174,13 @@ impl Tls {
             key,
             ca,
         };
-        let epoch = Mutex::new(files.build(files.modified()?)?);
+        let state = Mutex::new(ReloadState {
+            epoch: files.build(files.pair()?, files.ca_stamp()?)?,
+            checked: Instant::now(),
+            error: None,
+        });
         Ok(Self {
-            reload: Some(Arc::new(Reloadable { files, epoch })),
+            reload: Some(Arc::new(Reloadable { files, state })),
         })
     }
 
@@ -174,7 +212,10 @@ impl Tls {
         match &self.reload {
             Some(reload) => {
                 let Some(c) = reload.current()?.connector else {
-                    return Ok(Box::new(s));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "TLS client connector not configured",
+                    ));
                 };
                 let host = addr
                     .rsplit_once(':')
@@ -257,8 +298,67 @@ async fn sessions_resume_only_within_a_certificate_epoch() {
     let first = config();
     assert_eq!(handshake(first.clone(), &client).await, HandshakeKind::Full);
     assert_eq!(handshake(config(), &client).await, HandshakeKind::Resumed);
-    std::fs::write(cert, next.pem()).unwrap();
+    let replacement = dir.path().join("replacement.pem");
+    std::fs::write(&replacement, next.pem()).unwrap();
+    File::open(&replacement)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    std::fs::rename(replacement, cert).unwrap();
+    tls.reload.as_ref().unwrap().force_recheck();
     let rotated = config();
     assert!(!Arc::ptr_eq(&first, &rotated));
     assert_eq!(handshake(rotated, &client).await, HandshakeKind::Full);
+}
+
+#[test]
+fn partial_rotation_keeps_the_epoch_only_with_unchanged_trust_roots() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    let ca = dir.path().join("ca.pem");
+    let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(&cert, leaf.cert.pem()).unwrap();
+    fs::write(&key, leaf.key_pair.serialize_pem()).unwrap();
+    fs::write(&ca, leaf.cert.pem()).unwrap();
+    let tls = Tls::new(
+        "peer",
+        cert.to_str().unwrap().into(),
+        key.to_str().unwrap().into(),
+        ca.to_str().unwrap().into(),
+    )
+    .unwrap();
+    let reload = tls.reload.unwrap();
+    let first = reload.current().unwrap().server;
+    let recheck = || {
+        reload.force_recheck();
+        reload.current()
+    };
+
+    let missing = dir.path().join("missing");
+    for path in [&cert, &key] {
+        fs::rename(path, &missing).unwrap();
+        assert!(Arc::ptr_eq(&first, &recheck().unwrap().server));
+        fs::rename(&missing, path).unwrap();
+    }
+    fs::write(&key, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+    File::open(&key)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &recheck().unwrap().server));
+    let checked = reload.state.lock().unwrap().checked;
+    assert!(Arc::ptr_eq(&first, &reload.current().unwrap().server));
+    assert_eq!(reload.state.lock().unwrap().checked, checked);
+
+    fs::remove_file(&ca).unwrap();
+    assert!(recheck().is_err());
+    fs::write(&ca, "invalid").unwrap();
+    assert!(recheck().is_err());
+    assert!(reload.current().is_err());
+    fs::write(&ca, leaf.cert.pem()).unwrap();
+    fs::write(&key, leaf.key_pair.serialize_pem()).unwrap();
+    assert!(!Arc::ptr_eq(&first, &recheck().unwrap().server));
 }

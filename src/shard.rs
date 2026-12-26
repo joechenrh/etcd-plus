@@ -847,6 +847,12 @@ impl Shard {
             .map_or(self.floor, |b| b.floor.max(self.floor))
     }
 
+    fn range_floor(&self, k: &[u8], end: &[u8]) -> i64 {
+        let mut floor = self.floor;
+        self.visit_range(k, end, |_, b| floor = floor.max(b.floor));
+        floor
+    }
+
     fn validate_revision(&self, q: &RangeRequest) -> Result<(), Error> {
         if q.revision > self.rev {
             return Err(future());
@@ -1283,16 +1289,18 @@ impl Shard {
                 .partition_point(|e| e.kv.as_ref().unwrap().mod_revision < start);
             for idx in since..h.versions.len() {
                 let v = &h.versions[idx];
-                let mut event = v.event.clone();
-                if need_prev_kv {
-                    if let Some(prev) = idx
-                        .checked_sub(1)
-                        .and_then(|p| h.versions.get(p))
-                        .filter(|p| p.kind == 0)
-                    {
-                        Arc::make_mut(&mut event).prev_kv = prev.kv.clone();
-                    }
-                }
+                let prev = idx
+                    .checked_sub(1)
+                    .filter(|_| need_prev_kv)
+                    .map(|p| &h.versions[p])
+                    .filter(|p| p.kind == 0);
+                let event = match prev {
+                    Some(prev) => Arc::new(Event {
+                        prev_kv: prev.kv.clone(),
+                        ..(*v.event).clone()
+                    }),
+                    None => v.event.clone(),
+                };
                 events.push((v.order, event));
             }
         };
@@ -1322,7 +1330,7 @@ impl Shard {
         if first {
             tx.send(res.clone());
         }
-        let floor = self.floor(&req.key);
+        let floor = self.range_floor(&req.key, &req.range_end);
         if req.start_revision != 0 && (cross || req.start_revision <= floor) {
             res.created = false;
             res.canceled = true;
@@ -1525,7 +1533,10 @@ impl Captured {
                 data.orders
                     .into_iter()
                     .zip(data.events)
-                    .map(|(order, e)| (order as usize, Arc::new(e))),
+                    .map(|(order, mut e)| {
+                        e.prev_kv = None;
+                        (order as usize, Arc::new(e))
+                    }),
             );
         }
         events.sort_by_key(|(order, e)| (e.kv.as_ref().unwrap().mod_revision, *order));
@@ -1712,6 +1723,37 @@ mod tests {
             }
         }
         assert!(live.is_empty() && replay.is_empty());
+    }
+
+    #[test]
+    fn historical_range_watch_respects_bucket_compaction() {
+        let mut s = Shard::new(1);
+        for _ in 0..3 {
+            s.apply(&put(b"/keyspaces/tidb/1/x", 0), false, &mut vec![])
+                .unwrap();
+        }
+        let floor = s.buckets["1"].floor;
+        assert!(floor > 0);
+        assert_eq!(s.floor, 0);
+        let (tx, mut rx) = Sink::channel();
+        s.watch(
+            WatchCreateRequest {
+                key: b"\x00".into(),
+                range_end: b"\x00".into(),
+                start_revision: floor,
+                prev_kv: true,
+                ..Default::default()
+            },
+            tx,
+            false,
+            false,
+        );
+        let mut buf = BytesMut::new();
+        rx.try_recv().unwrap().encode_into(&mut buf);
+        let res = WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap();
+        assert!(res.canceled);
+        assert_eq!(res.compact_revision, floor);
+        assert!(res.events.is_empty());
     }
 
     #[test]

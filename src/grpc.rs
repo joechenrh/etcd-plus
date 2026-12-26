@@ -142,6 +142,10 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Result<Bytes, Error> {
     e.execute(op).await.map(|v| frame(&v))
 }
 
+fn canceled(s: &str) -> Error {
+    (1, s.into())
+}
+
 async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Bytes>, Error> {
     loop {
         if let Some(b) = decode_frame(buf).map_err(invalid)? {
@@ -154,11 +158,11 @@ async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Byte
                 Err(invalid("truncated frame"))
             };
         };
-        let b = data.map_err(|_| (1, "stream reset".into()))?;
+        let b = data.map_err(|_| canceled("stream reset"))?;
         stream
             .flow_control()
             .release_capacity(b.len())
-            .map_err(|_| invalid("stream closed"))?;
+            .map_err(|_| canceled("stream closed"))?;
         buf.extend_from_slice(&b)
     }
 }
@@ -167,10 +171,10 @@ async fn write_bytes(out: &mut SendStream<Bytes>, mut b: Bytes) -> Result<(), Er
     while !b.is_empty() {
         out.reserve_capacity(b.len());
         let Some(Ok(n)) = std::future::poll_fn(|cx| out.poll_capacity(cx)).await else {
-            return Err(invalid("closed"));
+            return Err(canceled("closed"));
         };
         out.send_data(b.split_to(n.min(b.len())), false)
-            .map_err(|_| invalid("closed"))?;
+            .map_err(|_| canceled("closed"))?;
     }
     Ok(())
 }
@@ -270,6 +274,9 @@ async fn run(
                         let mut batch = BytesMut::new();
                         r.encode_into(&mut batch);
                         for _ in 1..16 {
+                            if batch.len() >= 64 << 10 {
+                                break;
+                            }
                             let Ok(next) = rx.try_recv() else { break };
                             next.encode_into(&mut batch);
                         }
