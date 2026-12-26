@@ -232,7 +232,7 @@ async fn admin(engine: &multiraft::Engine, stream: &mut tls::Socket) -> std::io:
                             .into()
                     }
                     Err((code, _)) => {
-                        status = if code == 3 {
+                        status = if code == shard::status::INVALID_ARGUMENT {
                             "400 Bad Request"
                         } else {
                             "503 Service Unavailable"

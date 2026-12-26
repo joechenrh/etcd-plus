@@ -80,7 +80,7 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Result<Bytes, Error> {
             let ttl = match result {
                 Ok(v) if !renew => return Ok(frame(&v)),
                 Ok(v) => LeaseTimeToLiveResponse::decode(v.as_slice()).unwrap().ttl,
-                Err((5, _)) => -1,
+                Err((status::NOT_FOUND, _)) => -1,
                 Err(err) => return Err(err),
             };
             return Ok(if renew {
@@ -150,13 +150,13 @@ async fn rpc(e: &Engine, path: &str, b: Bytes) -> Result<Bytes, Error> {
                 alarms: vec![],
             }))
         }
-        _ => return Err((12, "unknown method".into())),
+        _ => return Err((status::UNIMPLEMENTED, "unknown method".into())),
     }
     e.execute(op).await.map(|v| frame(&v))
 }
 
 fn canceled(s: &str) -> Error {
-    (1, s.into())
+    (status::CANCELED, s.into())
 }
 
 async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Bytes>, Error> {
@@ -301,7 +301,7 @@ async fn run(
         // Overflow must interrupt a write blocked on HTTP/2 flow control.
         return tokio::select! {
             biased;
-            _ = overflow.notified() => Err((8, "watch queue full".into())),
+            _ = overflow.notified() => Err((status::RESOURCE_EXHAUSTED, "watch queue full".into())),
             result = stream => result,
         };
     }

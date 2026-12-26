@@ -224,7 +224,6 @@ impl S3Client {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn get_object(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         match self.store.get(&self.path(key)?).await {
             Ok(result) => Ok(Some(

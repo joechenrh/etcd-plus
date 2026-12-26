@@ -37,7 +37,10 @@ impl LeaseDirectory {
         let ttl = q.ttl.max(1);
         let mut g = self.grants.lock().unwrap();
         if g.contains_key(&id) || self.locate(id).is_some() {
-            return Err((6, "etcdserver: lease already exists".into()));
+            return Err((
+                status::ALREADY_EXISTS,
+                "etcdserver: lease already exists".into(),
+            ));
         }
         g.insert(
             id,
@@ -278,7 +281,7 @@ impl Engine {
                         .remote(peer, PacketKind::Lease, 0, c.encode_to_vec())
                         .await
                     {
-                        Err((5, _)) => continue,
+                        Err((status::NOT_FOUND, _)) => continue,
                         result => return result,
                     }
                 }
@@ -318,21 +321,20 @@ mod tests {
 
     #[test]
     fn async_snapshot_and_restart() {
-        let dir = std::env::temp_dir().join(format!("snapshot-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
         for restart in [false, true] {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(snapshot_round(&dir, restart));
+            runtime.block_on(snapshot_round(dir.path(), restart));
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn bound_renewals_do_not_advance_raft() {
-        let dir = std::env::temp_dir().join(format!("renew-{}", std::process::id()));
-        let e = single_node(&dir, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let e = single_node(dir.path(), None).await;
         for id in [7, 8] {
             e.grant(LeaseGrantRequest { id, ttl: 60 }).unwrap();
             e.execute(RequestOp {
@@ -371,7 +373,6 @@ mod tests {
             .unwrap();
             assert_eq!(renew(id).await, Err(missing()));
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     async fn snapshot_round(dir: &std::path::Path, restart: bool) {

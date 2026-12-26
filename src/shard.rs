@@ -39,26 +39,41 @@ pub fn spans_multiple_shards(k: &[u8], end: &[u8]) -> bool {
         .is_some_and(|s| s.starts_with(b"/") || s == b"0")
 }
 
+pub mod status {
+    pub const CANCELED: u8 = 1;
+    pub const INVALID_ARGUMENT: u8 = 3;
+    pub const NOT_FOUND: u8 = 5;
+    pub const ALREADY_EXISTS: u8 = 6;
+    pub const RESOURCE_EXHAUSTED: u8 = 8;
+    pub const OUT_OF_RANGE: u8 = 11;
+    pub const UNIMPLEMENTED: u8 = 12;
+    pub const UNAVAILABLE: u8 = 14;
+    pub const DATA_LOSS: u8 = 15;
+}
+
 pub type Error = (u8, String);
 pub type Reply = Result<Vec<u8>, Error>;
 pub fn invalid(s: &str) -> Error {
-    (3, format!("etcdserver: {s}"))
+    (status::INVALID_ARGUMENT, format!("etcdserver: {s}"))
 }
 
 pub fn missing() -> Error {
-    (5, "etcdserver: requested lease not found".into())
+    (
+        status::NOT_FOUND,
+        "etcdserver: requested lease not found".into(),
+    )
 }
 
 fn compacted() -> Error {
     (
-        11,
+        status::OUT_OF_RANGE,
         "etcdserver: mvcc: required revision has been compacted".into(),
     )
 }
 
 fn future() -> Error {
     (
-        11,
+        status::OUT_OF_RANGE,
         "etcdserver: mvcc: required revision is a future revision".into(),
     )
 }
@@ -305,14 +320,14 @@ struct ColdBucket {
 
 impl ColdBucket {
     fn decode_for(ks: &str, bytes: &[u8]) -> Result<Self, Error> {
-        let data = Self::decode(bytes).map_err(|e| (15, e.to_string()))?;
+        let data = Self::decode(bytes).map_err(|e| (status::DATA_LOSS, e.to_string()))?;
         if data.orders.len() != data.events.len()
             || data
                 .events
                 .iter()
                 .any(|e| e.kv.as_ref().and_then(|kv| split(&kv.key)).map(|x| x.0) != Some(ks))
         {
-            return Err((15, "invalid cold bucket".into()));
+            return Err((status::DATA_LOSS, "invalid cold bucket".into()));
         }
         Ok(data)
     }
@@ -1012,7 +1027,7 @@ impl Shard {
         } else if let Some(p) = &op.request_put {
             let prev = self.select(&p.key, &[], i64::MAX).pop();
             if (p.ignore_value || p.ignore_lease) && prev.is_none() {
-                return Err((3, "etcdserver: key not found".into()));
+                return Err((status::INVALID_ARGUMENT, "etcdserver: key not found".into()));
             }
             let mut x = prev.clone().unwrap_or_else(|| KeyValue {
                 key: p.key.clone(),
@@ -1143,7 +1158,7 @@ impl Shard {
     ) -> Reply {
         if let Some(topo) = &c.topology {
             if topo.version != self.topology.as_ref().map_or(1, |old| old.version + 1) {
-                return Err((14, "topology changed concurrently".into()));
+                return Err((status::UNAVAILABLE, "topology changed concurrently".into()));
             }
             self.topology = Some(topo.clone());
             return Ok(vec![]);
@@ -1151,7 +1166,10 @@ impl Shard {
         if let Some(intent) = &c.intent {
             // Concurrent coordinators may have built targets from the same previous intent.
             if intent.version != self.intent.as_ref().map_or(1, |old| old.version + 1) {
-                return Err((14, "membership changed concurrently".into()));
+                return Err((
+                    status::UNAVAILABLE,
+                    "membership changed concurrently".into(),
+                ));
             }
             self.intent = Some(Arc::new(intent.clone()));
             return Ok(vec![]);
@@ -1660,7 +1678,7 @@ mod tests {
         assert_eq!(restored.topology, placement.topology);
         assert_eq!(
             restored.apply(&placement, true, &mut vec![]),
-            Err((14, "topology changed concurrently".into()))
+            Err((status::UNAVAILABLE, "topology changed concurrently".into()))
         );
         assert_eq!(restored.intent.as_deref(), cmd.intent.as_ref());
         assert!(restored.apply(&cmd, true, &mut vec![]).is_err());

@@ -48,9 +48,9 @@ pub(super) async fn fetch_bucket(s3: &S3Client, stub: &ColdStub) -> Result<Vec<u
     let bytes = s3
         .get_range(&stub.object_key, stub.offset, stub.len as u64)
         .await
-        .map_err(|e| (14, e.to_string()))?;
+        .map_err(|e| (status::UNAVAILABLE, e.to_string()))?;
     if crc32fast::hash(&bytes) != stub.crc32 {
-        return Err((15, "cold bucket CRC mismatch".into()));
+        return Err((status::DATA_LOSS, "cold bucket CRC mismatch".into()));
     }
     Ok(bytes)
 }
@@ -289,11 +289,7 @@ impl Engine {
     pub(super) async fn sweep(self: Arc<Self>, s3: S3Client) {
         let idle = self.cfg.cold_idle_sec;
         let idle_ms = i64::try_from(idle.saturating_mul(1000)).unwrap_or(i64::MAX);
-        let interval = if idle == 1 {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_secs((idle / 2).clamp(1, 30))
-        };
+        let interval = Duration::from_millis((idle_ms / 2).clamp(500, 30_000) as u64);
         let mut tracker = ColdPacks {
             seq: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -521,7 +517,7 @@ mod tests {
         let mut tracker = ColdPacks::default();
         e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
         store.corrupt.store(true, Ordering::SeqCst);
-        assert_eq!(e.execute(range(0)).await.unwrap_err().0, 15);
+        assert_eq!(e.execute(range(0)).await.unwrap_err().0, status::DATA_LOSS);
         assert_inflight(0);
         assert!(e.rehydrating.lock().unwrap().is_empty());
         let (a, b) = tokio::join!(e.execute(range(0)), e.execute(range(0)));

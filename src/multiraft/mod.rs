@@ -298,7 +298,7 @@ struct Group {
 }
 
 fn unavailable() -> Error {
-    (14, "etcdserver: no leader".into())
+    (status::UNAVAILABLE, "etcdserver: no leader".into())
 }
 
 struct LeaseState {
@@ -748,7 +748,7 @@ impl Engine {
                     .try_remote(target, PacketKind::Forward, i, c.encode_to_vec())
                     .await?
                 {
-                    Err((14, _)) if !local || retry => continue,
+                    Err((status::UNAVAILABLE, _)) if !local || retry => continue,
                     Ok(data) => {
                         if !local {
                             self.leaders[i].store(target, Ordering::Relaxed);
@@ -784,7 +784,10 @@ impl Engine {
                     });
                     permits.push(q.try_acquire_owned().map_err(|_| {
                         metrics::REJECTIONS.fetch_add(1, Ordering::Relaxed);
-                        (8, "too many requests for keyspace".into())
+                        (
+                            status::RESOURCE_EXHAUSTED,
+                            "too many requests for keyspace".into(),
+                        )
                     })?)
                 }
             }
@@ -845,7 +848,7 @@ impl Engine {
                 Ok(b) => c
                     .grants
                     .push(LeaseGrantRequest::decode(b.as_slice()).map_err(|_| unavailable())?),
-                Err((5, _)) => continue,
+                Err((status::NOT_FOUND, _)) => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -975,7 +978,7 @@ impl Group {
                 || self.membership.contains(p.id)
                 || self.membership.members.iter().any(|m| m.peer == p.peer)
             {
-                return Err((6, "member already exists".into()));
+                return Err((status::ALREADY_EXISTS, "member already exists".into()));
             }
         } else if !self.membership.contains(cc.node_id) {
             return Ok(false);
@@ -1867,8 +1870,8 @@ pub(crate) mod tests {
 
     #[test]
     fn queued_workers_share_a_sync() {
-        let dir = std::env::temp_dir().join(format!("group-{}", std::process::id()));
-        let mut wal = Wal::open(&dir, |_, _, _| unreachable!()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), |_, _, _| unreachable!()).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let mut waiters = vec![];
         for ids in [[0, 2], [1, 3]] {
@@ -1909,13 +1912,12 @@ pub(crate) mod tests {
         assert_eq!(wal.syncs, 1);
         drop(wal);
         let mut replayed = vec![];
-        Wal::open(&dir, |_, id, b| {
+        Wal::open(dir.path(), |_, id, b| {
             replayed.push(id);
             Ok(Record::decode(b)?.seq)
         })
         .unwrap();
         assert_eq!(replayed, [0, 2, 1, 3]);
-        fs::remove_dir_all(dir).unwrap()
     }
 
     #[test]
@@ -2124,8 +2126,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn tick_fences_expiration_until_step_down() {
-        let dir = std::env::temp_dir().join(format!("expire-{}", std::process::id()));
-        let e = single_node(&dir, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let e = single_node(dir.path(), None).await;
         let mut g = Group {
             persisting: VecDeque::new(),
             deferred: None,
@@ -2222,7 +2224,6 @@ pub(crate) mod tests {
         assert_eq!(g.expirations.capacity(), 0);
         assert!(rx.await.is_err());
         assert!(!g.state.read().unwrap().leases[&2].is_expiring());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     pub(super) async fn start_cluster(

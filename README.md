@@ -161,7 +161,7 @@ See `cargo test --test ops mtls_rotation_and_metrics` for an end-to-end certific
 
 | Path | Description |
 |---|---|
-| `src/` | Rust `etcd-plus` server (`multiraft.rs`, `shard.rs`, `wal.rs`, `s3.rs`, `grpc.rs`, `pb.rs`, `tls.rs`, `metrics.rs`, `main.rs`) |
+| `src/` | Rust `etcd-plus` server with `multiraft/` (`mod.rs`, `tiering.rs`, `transport.rs`, `coordinator.rs`, `lease_router.rs`), `shard.rs`, `wal.rs`, `s3.rs`, `grpc.rs`, `pb.rs`, `tls.rs`, `metrics.rs`, `main.rs` |
 | `tests/` | Integration tests (`ops.rs` + `support/s3.rs`: mTLS rotation, Prometheus metrics, S3 cold tiering & checkpoint restore, dynamic membership, 6-node online shard rebalance) |
 | `cmd/metabackup/` | Consistent multi-shard backup & clean-cluster restore CLI (Local / S3 / MinIO SigV4) |
 | `cmd/{diffprobe,densityprobe,faultprobe,etcdnode}/` | Differential compatibility, density benchmark, fault-injection, and embedded etcd v3.5.10 baseline tools |

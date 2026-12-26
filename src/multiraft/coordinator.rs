@@ -94,11 +94,11 @@ impl Engine {
             let id = match change {
                 MemberChange::Add(peer) => {
                     if members.iter().any(|p| p.peer == peer) {
-                        return Err((6, "peer already exists".into()));
+                        return Err((status::ALREADY_EXISTS, "peer already exists".into()));
                     }
                     let id = first.max_id + 1;
                     if id > 65535 {
-                        return Err((8, "member IDs exhausted".into()));
+                        return Err((status::RESOURCE_EXHAUSTED, "member IDs exhausted".into()));
                     }
                     let client = self.cfg.clients.get(&id).cloned().unwrap_or_default();
                     members.push(PeerInfo { id, peer, client });
@@ -106,7 +106,7 @@ impl Engine {
                 }
                 MemberChange::Remove(id) => {
                     if !first.contains(id) {
-                        return Err((5, "unknown member".into()));
+                        return Err((status::NOT_FOUND, "unknown member".into()));
                     }
                     if members.len() == 1 {
                         return Err(invalid("cannot remove last voter"));
@@ -192,7 +192,9 @@ impl Engine {
             loop {
                 match self.reconcile_placement(&target).await {
                     Ok(true) => return Ok((version, target.voters)),
-                    Ok(false) | Err((14, _)) => sleep(Duration::from_millis(20)).await,
+                    Ok(false) | Err((status::UNAVAILABLE, _)) => {
+                        sleep(Duration::from_millis(20)).await
+                    }
                     Err(err) => return Err(err),
                 }
             }

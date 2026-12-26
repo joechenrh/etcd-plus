@@ -437,16 +437,6 @@ pub fn decode_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, &'static str> {
     Ok(Some(buf.split_to(len).freeze()))
 }
 
-#[test]
-fn framing() {
-    let mut b = BytesMut::from(&frame(b"abc")[..6]);
-    assert!(decode_frame(&mut b).unwrap().is_none());
-    b.extend_from_slice(b"bc");
-    assert_eq!(decode_frame(&mut b).unwrap().unwrap(), "abc");
-    b.extend_from_slice(&[1, 0, 0, 0, 0]);
-    assert!(decode_frame(&mut b).is_err())
-}
-
 #[derive(Clone, PartialEq, Message)]
 pub struct MemberAddRequest {
     #[prost(string, repeated, tag = "1")]
@@ -487,4 +477,14 @@ pub struct PeerInfo {
     pub peer: String,
     #[prost(string, tag = "3")]
     pub client: String,
+}
+
+#[test]
+fn framing() {
+    let mut b = BytesMut::from(&frame(b"abc")[..6]);
+    assert!(decode_frame(&mut b).unwrap().is_none());
+    b.extend_from_slice(b"bc");
+    assert_eq!(decode_frame(&mut b).unwrap().unwrap(), "abc");
+    b.extend_from_slice(&[1, 0, 0, 0, 0]);
+    assert!(decode_frame(&mut b).is_err())
 }

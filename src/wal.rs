@@ -141,7 +141,7 @@ impl Wal {
             let mut p = 0;
             while p < data.len() {
                 let b = &data[p..];
-                if b.iter().take(13).all(|x| *x == 0) && b.iter().all(|x| *x == 0) {
+                if b.iter().all(|x| *x == 0) {
                     break;
                 }
                 let n = if b.len() >= 13 {
@@ -285,26 +285,25 @@ impl Wal {
 
 #[test]
 fn torn_tail() -> io::Result<()> {
-    let d = std::env::temp_dir().join(format!("wal-{}", std::process::id()));
-    let mut w = Wal::open(&d, |_, _, _| unreachable!())?;
+    let dir = tempfile::tempdir()?;
+    let mut w = Wal::open(dir.path(), |_, _, _| unreachable!())?;
     w.append(1, 2, 3, b"abc")?;
     w.file.write_all_at(&[1, 2], 16)?;
     w.sync()?;
     drop(w);
-    let w = Wal::open(&d, |_, id, b| {
+    let w = Wal::open(dir.path(), |_, id, b| {
         assert_eq!(id, 2);
         assert_eq!(b, b"abc");
         Ok(3)
     })?;
     assert_eq!(w.pos, 16);
-    drop(w);
-    fs::remove_dir_all(d)
+    Ok(())
 }
 
 #[test]
 fn truncate_before_requires_every_shard() -> io::Result<()> {
-    let dir = std::env::temp_dir().join(format!("truncate-{}", std::process::id()));
-    let mut wal = Wal::open(&dir, |_, _, _| unreachable!())?;
+    let dir = tempfile::tempdir()?;
+    let mut wal = Wal::open(dir.path(), |_, _, _| unreachable!())?;
     wal.append(1, 0, 5, b"a")?;
     wal.append(1, 1, 7, b"b")?;
     let sealed = wal.segments[0].path.clone();
@@ -315,8 +314,7 @@ fn truncate_before_requires_every_shard() -> io::Result<()> {
     assert!(!sealed.exists());
     assert_eq!(wal.segments.len(), 1);
     assert!(wal.segments[0].path.exists());
-    drop(wal);
-    fs::remove_dir_all(dir)
+    Ok(())
 }
 
 #[test]

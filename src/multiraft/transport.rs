@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn election_forward_and_restart() {
-        let path = std::env::temp_dir().join(format!("multi-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
         let mut peers = std::collections::BTreeMap::new();
         for restart in [false, true] {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -471,9 +471,8 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(check_cluster(&path, &mut peers, restart));
+            runtime.block_on(check_cluster(dir.path(), &mut peers, restart));
         }
-        fs::remove_dir_all(path).unwrap()
     }
 
     async fn check_cluster(
