@@ -17,6 +17,28 @@ pub fn split(k: &[u8]) -> Option<(&str, &[u8])> {
     (i > 0).then_some((std::str::from_utf8(&rest[..i]).ok()?, &rest[i + 1..]))
 }
 
+pub fn shard_for_key(k: &[u8], n: usize) -> usize {
+    let Some(rest) = k.strip_prefix(ROOT) else {
+        return 0;
+    };
+    let ks = rest.split(|&b| b == b'/').next().unwrap();
+    if ks.is_empty() {
+        return 0;
+    }
+    ks.iter()
+        .fold(2166136261u32, |h, b| (h ^ *b as u32).wrapping_mul(16777619)) as usize
+        % n
+}
+
+pub fn spans_multiple_shards(k: &[u8], end: &[u8]) -> bool {
+    if end.is_empty() {
+        return false;
+    }
+    let Some((ks, _)) = split(k) else { return true };
+    !end.strip_prefix(&k[..ROOT.len() + ks.len()])
+        .is_some_and(|s| s.starts_with(b"/") || s == b"0")
+}
+
 pub type Error = (u8, String);
 pub type Reply = Result<Vec<u8>, Error>;
 pub fn invalid(s: &str) -> Error {
@@ -303,6 +325,7 @@ enum BucketState {
 }
 
 struct KsBucket {
+    leased_keys: usize,
     floor: i64,
     last_access: AtomicI64,
     version: u64,
@@ -313,6 +336,7 @@ struct KsBucket {
 impl Default for KsBucket {
     fn default() -> Self {
         Self {
+            leased_keys: 0,
             floor: 0,
             last_access: AtomicI64::new(now()),
             version: 0,
@@ -326,6 +350,7 @@ impl Clone for KsBucket {
     fn clone(&self) -> Self {
         Self {
             floor: self.floor,
+            leased_keys: self.leased_keys,
             last_access: AtomicI64::new(self.last_access.load(Ordering::Relaxed)),
             version: self.version,
             state: self.state.clone(),
@@ -335,6 +360,15 @@ impl Clone for KsBucket {
 }
 
 impl KsBucket {
+    fn recount_leased_keys(&mut self, rev: i64) {
+        self.leased_keys = self
+            .hot()
+            .iter()
+            .filter_map(|h| h.get(rev))
+            .filter(|kv| kv.lease != 0)
+            .count();
+    }
+
     fn hot(&self) -> &[History] {
         match &self.state {
             BucketState::Hot(keys) => keys,
@@ -558,7 +592,7 @@ impl Shard {
     }
 
     fn visit_range(&self, k: &[u8], end: &[u8], mut visit: impl FnMut(&Arc<str>, &KsBucket)) {
-        if !crate::multiraft::spans_multiple_shards(k, end) {
+        if !spans_multiple_shards(k, end) {
             if let Some((ks, _)) = split(k) {
                 if let Some((id, b)) = self.buckets.get_key_value(ks) {
                     visit(id, b)
@@ -620,14 +654,6 @@ impl Shard {
         })
     }
 
-    fn leased(leases: &Leases) -> HashSet<&str> {
-        leases
-            .values()
-            .flat_map(|l| &l.keys)
-            .filter_map(|k| split(k).map(|x| x.0))
-            .collect()
-    }
-
     pub fn collect_evictable(
         &self,
         idle_ms: i64,
@@ -637,7 +663,6 @@ impl Shard {
         if Arc::strong_count(&self.eviction_guard) > 1 {
             return vec![];
         }
-        let leased = Self::leased(&self.leases);
         let time = now();
         let mut left = max_bytes;
         let mut out = vec![];
@@ -648,7 +673,7 @@ impl Shard {
             let BucketState::Hot(keys) = &b.state else {
                 continue;
             };
-            if !b.idle(time, idle_ms) || leased.contains(ks.as_ref()) {
+            if !b.idle(time, idle_ms) || b.leased_keys != 0 {
                 continue;
             }
             if keys
@@ -687,7 +712,6 @@ impl Shard {
         if Arc::strong_count(&self.eviction_guard) > 1 {
             return 0;
         }
-        let leased = Self::leased(&self.leases);
         let time = now();
         let mut count = 0;
         for (ks, version, stub) in evicted {
@@ -697,7 +721,7 @@ impl Shard {
             if matches!(b.state, BucketState::Hot(_))
                 && b.version == version
                 && b.idle(time, idle_ms)
-                && !leased.contains(ks.as_ref())
+                && b.leased_keys == 0
             {
                 let b = Arc::make_mut(b);
                 b.state = BucketState::Cold(stub);
@@ -762,10 +786,12 @@ impl Shard {
                 event: Arc::new(event),
             });
         }
+        let rev = self.rev;
         let b = self.bucket_mut(ks);
         b.floor = data.floor;
         b.revisions = data.revisions.into();
         b.state = BucketState::Hot(keys);
+        b.recount_leased_keys(rev);
         b.touch();
         Ok(true)
     }
@@ -804,21 +830,20 @@ impl Shard {
         key: &'a [u8],
         end: &'a [u8],
     ) -> Option<impl Iterator<Item = &'a History>> {
-        let (keys, suffix) = if let Some((ks, suffix)) =
-            split(key).filter(|_| !crate::multiraft::spans_multiple_shards(key, end))
-        {
-            let keys = self.buckets.get(ks).map_or(&[][..], |b| {
-                b.touch();
-                b.hot()
-            });
-            let start = keys.partition_point(|h| h.suffix.as_slice() < suffix);
-            (&keys[start..], suffix)
-        } else if end.is_empty() {
-            let h = self.other.get(key);
-            (h.map_or(&[][..], std::slice::from_ref), &[][..])
-        } else {
-            return None;
-        };
+        let (keys, suffix) =
+            if let Some((ks, suffix)) = split(key).filter(|_| !spans_multiple_shards(key, end)) {
+                let keys = self.buckets.get(ks).map_or(&[][..], |b| {
+                    b.touch();
+                    b.hot()
+                });
+                let start = keys.partition_point(|h| h.suffix.as_slice() < suffix);
+                (&keys[start..], suffix)
+            } else if end.is_empty() {
+                let h = self.other.get(key);
+                (h.map_or(&[][..], std::slice::from_ref), &[][..])
+            } else {
+                return None;
+            };
         Some(keys.iter().take_while(move |h| {
             if end.is_empty() {
                 h.suffix == suffix
@@ -1240,11 +1265,16 @@ impl Shard {
                             .insert(k.clone());
                     }
                 }
-                if self.retain > 0 {
+                if self.retain > 0 || old != kv.lease {
                     if let Some((ks, _)) = split(k) {
                         let b =
                             Arc::make_mut(Arc::make_mut(&mut self.buckets).get_mut(ks).unwrap());
-                        if b.revisions.back() != Some(&self.rev) {
+                        if old == 0 && kv.lease != 0 {
+                            b.leased_keys += 1;
+                        } else if old != 0 && kv.lease == 0 {
+                            b.leased_keys -= 1;
+                        }
+                        if self.retain > 0 && b.revisions.back() != Some(&self.rev) {
                             b.revisions.push_back(self.rev);
                             if b.revisions.len() > self.retain {
                                 b.floor = b.revisions.pop_front().unwrap();
@@ -1458,6 +1488,9 @@ impl Shard {
                 .insert(kv.key.clone());
         }
         s.leases = leases;
+        for bucket in Arc::make_mut(&mut s.buckets).values_mut() {
+            Arc::make_mut(bucket).recount_leased_keys(s.rev);
+        }
         for w in std::mem::take(&mut self.hub.prefixes)
             .into_values()
             .flatten()
@@ -1910,22 +1943,26 @@ mod tests {
 
     #[test]
     fn lease_index_tracks_moves_detaches_and_deletes() {
+        let a = b"/keyspaces/tidb/1/a".as_slice();
+        let b = b"/keyspaces/tidb/1/b".as_slice();
         let mut s = Shard::new(0);
         for id in [1, 2] {
-            let mut c = put(b"a", id);
+            let mut c = put(a, id);
             c.grants.push(LeaseGrantRequest { id, ttl: 30 });
             s.apply(&c, true, &mut vec![]).unwrap();
+            assert_eq!(s.buckets["1"].leased_keys, 1);
         }
         assert!(s.leases[&1].keys.is_empty());
-        assert!(s.leases[&2].keys.contains(b"a".as_slice()));
-        s.apply(&put(b"a", 0), true, &mut vec![]).unwrap();
+        assert!(s.leases[&2].keys.contains(a));
+        s.apply(&put(a, 0), true, &mut vec![]).unwrap();
         assert!(s.leases[&2].keys.is_empty());
-        s.apply(&put(b"b", 1), true, &mut vec![]).unwrap();
+        assert_eq!(s.buckets["1"].leased_keys, 0);
+        s.apply(&put(b, 1), true, &mut vec![]).unwrap();
         let delete = Command {
             op: Some(RequestOp {
                 request_delete_range: Some(DeleteRangeRequest {
-                    key: b"b".into(),
-                    range_end: b"c".into(),
+                    key: b.into(),
+                    range_end: b"/keyspaces/tidb/1/c".into(),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1934,6 +1971,22 @@ mod tests {
         };
         s.apply(&delete, false, &mut vec![]).unwrap();
         assert!(s.leases[&1].keys.is_empty());
+        assert_eq!(s.buckets["1"].leased_keys, 0);
+        for key in [a, b] {
+            s.apply(&put(key, 2), false, &mut vec![]).unwrap();
+        }
+        s.restore(s.capture().image());
+        assert_eq!(s.buckets["1"].leased_keys, 2);
+        s.apply(
+            &Command {
+                revoke: vec![2],
+                ..Default::default()
+            },
+            false,
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(s.buckets["1"].leased_keys, 0);
     }
 
     #[test]
