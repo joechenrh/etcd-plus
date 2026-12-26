@@ -241,14 +241,11 @@ impl RequestOp {
     pub fn visit<'a>(&'a self, f: &mut impl FnMut(&'a [u8], &[u8], Option<i64>)) {
         if let Some(r) = &self.request_range {
             f(&r.key, &r.range_end, None)
-        }
-        if let Some(p) = &self.request_put {
+        } else if let Some(p) = &self.request_put {
             f(&p.key, &[], Some(if p.ignore_lease { 0 } else { p.lease }))
-        }
-        if let Some(d) = &self.request_delete_range {
+        } else if let Some(d) = &self.request_delete_range {
             f(&d.key, &d.range_end, Some(0))
-        }
-        if let Some(t) = &self.request_txn {
+        } else if let Some(t) = &self.request_txn {
             for c in &t.compare {
                 f(&c.key, &c.range_end, None)
             }
@@ -259,11 +256,15 @@ impl RequestOp {
     }
 
     pub fn read_only(&self) -> bool {
-        self.request_range.is_some()
-            || self
-                .request_txn
-                .as_ref()
-                .is_some_and(|t| t.success.iter().chain(&t.failure).all(Self::read_only))
+        if self.request_range.is_some() {
+            true
+        } else if self.request_put.is_some() || self.request_delete_range.is_some() {
+            false
+        } else if let Some(t) = &self.request_txn {
+            t.success.iter().chain(&t.failure).all(Self::read_only)
+        } else {
+            false
+        }
     }
 }
 
@@ -1719,6 +1720,26 @@ fn rollback_and_snapshot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_op_uses_first_present_arm() {
+        let mut op = RequestOp {
+            request_range: Some(RangeRequest::default()),
+            request_put: Some(PutRequest {
+                lease: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(op.read_only());
+        let mut leases = vec![];
+        op.visit(&mut |_, _, lease| leases.push(lease));
+        assert_eq!(leases, [None]);
+
+        op.request_range = None;
+        op.request_txn = Some(TxnRequest::default());
+        assert!(!op.read_only());
+    }
 
     #[test]
     fn placement_and_removal_are_checked_in_commit_order() {

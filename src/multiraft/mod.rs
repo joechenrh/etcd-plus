@@ -1012,14 +1012,14 @@ impl Engine {
         let mut claimed = Vec::new();
         for id in leases {
             match self.claim_lease(id, i).await {
-                Ok(Some((node, grant))) => {
-                    claimed.push((id, node));
+                Ok(Some((node, generation, grant))) => {
+                    claimed.push((id, node, generation));
                     c.grants.push(grant);
                 }
                 Ok(None) | Err((status::NOT_FOUND, _)) => continue,
                 Err(err) => {
-                    for (id, node) in claimed {
-                        self.finish_claim(node, id, i, false).await;
+                    for (id, node, generation) in claimed {
+                        self.finish_claim(node, id, i, generation, false).await;
                     }
                     return Err(err);
                 }
@@ -1035,7 +1035,7 @@ impl Engine {
             let response = TxnResponse::decode(bytes.as_slice()).map_err(|_| unavailable())?;
             txn.attached_leases(&response, &mut attached);
         }
-        for (id, node) in claimed {
+        for (id, node, generation) in claimed {
             let bound = if result.is_ok() {
                 txn.is_none() || attached.contains(&id)
             } else if self.leases.locate(id) == Some(i) {
@@ -1051,7 +1051,7 @@ impl Engine {
                     Err(_) => continue,
                 }
             };
-            self.finish_claim(node, id, i, bound).await;
+            self.finish_claim(node, id, i, generation, bound).await;
         }
         result
     }

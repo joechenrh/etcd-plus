@@ -1,8 +1,11 @@
 use super::*;
 
+pub(super) const CLAIM_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Reservation {
     lease: Lease,
     state: ReservationState,
+    next_generation: u64,
 }
 
 enum ReservationState {
@@ -11,6 +14,7 @@ enum ReservationState {
         shard: usize,
         claimed_at: Instant,
         inflight: usize,
+        generation: u64,
     },
     Bound {
         shard: usize,
@@ -57,6 +61,7 @@ impl LeaseDirectory {
             Reservation {
                 lease: Lease::new(ttl),
                 state: ReservationState::Unclaimed,
+                next_generation: 1,
             },
         );
         Ok(LeaseGrantResponse {
@@ -81,32 +86,41 @@ impl LeaseDirectory {
             };
         }
         let grant = grants.get_mut(&id).ok_or_else(missing)?;
-        match &mut grant.state {
+        let generation = match &mut grant.state {
             ReservationState::Unclaimed => {
                 if grant.lease.remaining() == 0 {
                     return Err(missing());
                 }
+                let generation = grant.next_generation;
+                grant.next_generation += 1;
                 grant.state = ReservationState::Claiming {
                     shard,
                     claimed_at: Instant::now(),
                     inflight: 1,
+                    generation,
                 };
+                generation
             }
             ReservationState::Claiming {
                 shard: s,
                 claimed_at,
                 inflight,
+                generation,
             } if *s == shard => {
                 *claimed_at = Instant::now();
                 *inflight += 1;
+                *generation
             }
             _ => return Err(missing()),
-        }
-        Ok(LeaseGrantRequest {
+        };
+        let mut response = generation.to_be_bytes().to_vec();
+        LeaseGrantRequest {
             id,
             ttl: grant.lease.ttl,
         }
-        .encode_to_vec())
+        .encode(&mut response)
+        .unwrap();
+        Ok(response)
     }
 
     fn route(&self, id: i64, c: &Command, local: bool) -> Result<LeaseRoute, Error> {
@@ -175,16 +189,19 @@ impl LeaseDirectory {
         }
     }
 
-    fn finalize_claim(&self, id: i64, shard: usize, bound: bool, is_local: bool) {
+    fn finalize_claim(&self, id: i64, shard: usize, generation: u64, bound: bool, is_local: bool) {
         let mut grants = self.grants.lock().unwrap();
         let Some(grant) = grants.get_mut(&id) else {
             return;
         };
         if let ReservationState::Claiming {
-            shard: s, inflight, ..
+            shard: s,
+            generation: g,
+            inflight,
+            ..
         } = &mut grant.state
         {
-            if *s != shard {
+            if *s != shard || *g != generation {
                 return;
             }
             if !bound {
@@ -209,7 +226,7 @@ impl LeaseDirectory {
                 ReservationState::Claiming {
                     shard, claimed_at, ..
                 } => {
-                    if claimed_at.elapsed() >= FORWARD_TIMEOUT {
+                    if claimed_at.elapsed() >= CLAIM_TIMEOUT {
                         if !is_local(shard) {
                             return false;
                         }
@@ -274,9 +291,12 @@ impl Engine {
         data: Vec<u8>,
     ) -> Result<(u64, Vec<u8>), Error> {
         // Explicit IDs can have any prefix, so the creator is only a hint.
-        let creator = (id as u64) >> 48;
+        let creator = (id as u64) >> 47;
         let mut preferred = if kind == PacketKind::Claim {
-            self.shard_voters(shard)
+            let leader = self.leaders[shard].load(Ordering::Relaxed);
+            let mut voters = self.shard_voters(shard);
+            voters.sort_by_key(|&peer| peer != leader);
+            voters
         } else {
             Vec::new()
         };
@@ -312,7 +332,7 @@ impl Engine {
         &self,
         id: i64,
         shard: usize,
-    ) -> Result<Option<(u64, LeaseGrantRequest)>, Error> {
+    ) -> Result<Option<(u64, u64, LeaseGrantRequest)>, Error> {
         let (node, bytes) = match self.leases.claim(id, shard) {
             Ok(bytes) => (self.cfg.id, bytes),
             Err((status::NOT_FOUND, _)) => {
@@ -324,20 +344,29 @@ impl Engine {
         if bytes.is_empty() {
             return Ok(None);
         }
-        let grant = LeaseGrantRequest::decode(bytes.as_slice()).map_err(|_| unavailable())?;
-        Ok(Some((node, grant)))
+        let (generation, payload) = bytes.split_first_chunk().ok_or_else(unavailable)?;
+        let grant = LeaseGrantRequest::decode(payload).map_err(|_| unavailable())?;
+        Ok(Some((node, u64::from_be_bytes(*generation), grant)))
     }
 
-    pub(super) fn finalize_claim(&self, id: i64, shard: usize, bound: bool) {
+    pub(super) fn finalize_claim(&self, id: i64, shard: usize, generation: u64, bound: bool) {
         self.leases
-            .finalize_claim(id, shard, bound, self.is_local_shard(shard));
+            .finalize_claim(id, shard, generation, bound, self.is_local_shard(shard));
     }
 
-    pub(super) async fn finish_claim(&self, node: u64, id: i64, shard: usize, bound: bool) {
+    pub(super) async fn finish_claim(
+        &self,
+        node: u64,
+        id: i64,
+        shard: usize,
+        generation: u64,
+        bound: bool,
+    ) {
         if node == self.cfg.id {
-            self.finalize_claim(id, shard, bound);
+            self.finalize_claim(id, shard, generation, bound);
         } else {
             let mut data = id.to_be_bytes().to_vec();
+            data.extend_from_slice(&generation.to_be_bytes());
             data.push(u8::from(bound));
             let _ = self
                 .remote(node, PacketKind::FinalizeClaim, shard, data)
@@ -347,7 +376,7 @@ impl Engine {
 
     pub fn grant(&self, q: LeaseGrantRequest) -> Result<LeaseGrantResponse, Error> {
         let id = if q.id == 0 {
-            (((self.cfg.id & 0x7fff) << 48) | (self.id() & 0xffffffffffff)) as i64
+            (((self.cfg.id & 0xffff) << 47) | (self.id() & 0x7fff_ffff_ffff)) as i64
         } else {
             q.id
         };
@@ -403,7 +432,7 @@ mod tests {
         else {
             panic!("expected outstanding claim");
         };
-        *claimed_at -= FORWARD_TIMEOUT;
+        *claimed_at -= CLAIM_TIMEOUT;
     }
 
     #[test]
@@ -417,29 +446,34 @@ mod tests {
         let grant = LeaseGrantRequest { id: 7, ttl: 60 };
         leases.grant(7, grant.clone()).unwrap();
         let age_claim = || age_claim(&leases, 7);
+        let response = |generation: u64| {
+            let mut bytes = generation.to_be_bytes().to_vec();
+            bytes.extend(grant.encode_to_vec());
+            bytes
+        };
         std::thread::scope(|scope| {
             let other = scope.spawn(|| leases.claim(7, 3));
-            assert_eq!(leases.claim(7, 3).unwrap(), grant.encode_to_vec());
-            assert_eq!(other.join().unwrap().unwrap(), grant.encode_to_vec());
+            assert_eq!(leases.claim(7, 3).unwrap(), response(1));
+            assert_eq!(other.join().unwrap().unwrap(), response(1));
         });
         assert!(matches!(
             leases.grants.lock().unwrap()[&7].state,
             ReservationState::Claiming { inflight: 2, .. }
         ));
-        leases.finalize_claim(7, 3, false, true);
+        leases.finalize_claim(7, 3, 1, false, true);
         assert!(matches!(
             leases.grants.lock().unwrap()[&7].state,
             ReservationState::Claiming { inflight: 1, .. }
         ));
         assert_eq!(leases.claim(7, 0), Err(missing()));
-        leases.finalize_claim(7, 3, false, true);
+        leases.finalize_claim(7, 3, 1, false, true);
         assert!(matches!(
             leases.grants.lock().unwrap()[&7].state,
             ReservationState::Unclaimed
         ));
         leases.claim(7, 3).unwrap();
         age_claim();
-        assert_eq!(leases.claim(7, 3).unwrap(), grant.encode_to_vec());
+        assert_eq!(leases.claim(7, 3).unwrap(), response(2));
         leases.expire_claims(|_| false);
         assert_eq!(leases.claim(7, 0), Err(missing()));
         age_claim();
@@ -453,6 +487,28 @@ mod tests {
         leases.claim(7, 0).unwrap();
     }
 
+    #[test]
+    fn expired_claim_cannot_release_a_new_claim() {
+        let leases = LeaseDirectory::new(HashMap::new());
+        leases
+            .grant(7, LeaseGrantRequest { id: 7, ttl: 60 })
+            .unwrap();
+        let claim = || {
+            let bytes = leases.claim(7, 3).unwrap();
+            u64::from_be_bytes(bytes[..8].try_into().unwrap())
+        };
+        let old_gen = claim();
+        age_claim(&leases, 7);
+        leases.expire_claims(|_| true);
+        let new_gen = claim();
+        assert!(new_gen > old_gen);
+        leases.finalize_claim(7, 3, old_gen, false, true);
+        assert!(matches!(
+            leases.grants.lock().unwrap()[&7].state,
+            ReservationState::Claiming { generation, inflight: 1, .. } if generation == new_gen
+        ));
+    }
+
     #[tokio::test]
     async fn local_creator_routes_claim_until_apply() {
         let dir = tempfile::tempdir().unwrap();
@@ -462,7 +518,7 @@ mod tests {
         e.grant(grant.clone()).unwrap();
         e.leases.claim(7, 0).unwrap();
         age_claim(&e.leases, 7);
-        e.finalize_claim(7, 0, true);
+        e.finalize_claim(7, 0, 1, true);
         e.leases.expire_claims(|_| true);
         let earlier = Command {
             op: Some(RequestOp {
@@ -512,7 +568,7 @@ mod tests {
         for id in 1..=3 {
             leases.grant(id, LeaseGrantRequest { id, ttl: 60 }).unwrap();
             leases.claim(id, id as usize).unwrap();
-            leases.finalize_claim(id, id as usize, true, true);
+            leases.finalize_claim(id, id as usize, 1, true, true);
         }
         leases.unbind_shard(1);
         leases.replace_shard_leases(2, &mut Shard::new(0), Image::default());
@@ -531,14 +587,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generated_lease_id_excludes_sign_bit() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
-        cfg.id = 0x8001;
-        cfg.peers = [(cfg.id, cfg.peers.remove(&1).unwrap())].into();
-        let (e, _) = Engine::recover(Arc::new(cfg), 1).await;
-        let grant = e.grant(LeaseGrantRequest { id: 0, ttl: 60 }).unwrap();
-        assert_eq!(grant.id >> 48, 1);
+    async fn generated_lease_id_preserves_creator() {
+        for member in [1, 0x8000, 0x8001, 0xffff] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+            cfg.id = member;
+            cfg.peers = [(member, cfg.peers.remove(&1).unwrap())].into();
+            let (e, _) = Engine::recover(Arc::new(cfg), 1).await;
+            let grant = e.grant(LeaseGrantRequest { id: 0, ttl: 60 }).unwrap();
+            assert!(grant.id >= 1 << 47);
+            assert_eq!((grant.id as u64) >> 47, member);
+        }
     }
 
     #[tokio::test]
@@ -667,7 +726,7 @@ mod tests {
         .unwrap();
         let client = &nodes[1];
         assert!(!*client.peers.read().unwrap()[&3].connected.borrow());
-        for id in [7, (3 << 48) | 7, i64::MAX] {
+        for id in [7, (3 << 47) | 7, i64::MAX] {
             nodes[0].grant(LeaseGrantRequest { id, ttl: 60 }).unwrap();
             let lookup = Command {
                 lookup: Some(LeaseTimeToLiveRequest { id, keys: true }),
@@ -701,7 +760,7 @@ mod tests {
         let op = RequestOp {
             request_put: Some(PutRequest {
                 key: b"key".into(),
-                lease: (2 << 48) | 1,
+                lease: (2 << 47) | 1,
                 ..Default::default()
             }),
             ..Default::default()
