@@ -342,9 +342,12 @@ impl KsBucket {
         }
     }
 
+    fn touch(&self) {
+        self.last_access.store(now(), Ordering::Relaxed);
+    }
+
     fn mutate(&mut self) -> &mut Vec<History> {
         self.version += 1;
-        self.last_access.store(now(), Ordering::Relaxed);
         let BucketState::Hot(keys) = &mut self.state else {
             unreachable!("cold mutation")
         };
@@ -580,12 +583,10 @@ impl Shard {
         visit: impl FnOnce(&mut dyn FnMut(&Arc<str>, &KsBucket)),
     ) -> Vec<(Arc<str>, ColdStub)> {
         let mut targets = HashMap::new();
-        let time = now();
-        visit(&mut |ks, b| match &b.state {
-            BucketState::Cold(stub) => {
+        visit(&mut |ks, b| {
+            if let BucketState::Cold(stub) = &b.state {
                 targets.insert(ks.clone(), stub.clone());
             }
-            BucketState::Hot(_) => b.last_access.store(time, Ordering::Relaxed),
         });
         targets.into_iter().collect()
     }
@@ -765,13 +766,15 @@ impl Shard {
         b.floor = data.floor;
         b.revisions = data.revisions.into();
         b.state = BucketState::Hot(keys);
-        b.last_access.store(now(), Ordering::Relaxed);
+        b.touch();
         Ok(true)
     }
 
     fn history(&mut self, k: &[u8]) -> &mut History {
         if let Some((ks, s)) = split(k) {
-            let v = self.bucket_mut(ks).mutate();
+            let b = self.bucket_mut(ks);
+            b.touch();
+            let v = b.mutate();
             let i = v
                 .binary_search_by(|h| h.suffix.as_slice().cmp(s))
                 .unwrap_or_else(|i| {
@@ -805,7 +808,7 @@ impl Shard {
             split(key).filter(|_| !crate::multiraft::spans_multiple_shards(key, end))
         {
             let keys = self.buckets.get(ks).map_or(&[][..], |b| {
-                b.last_access.store(now(), Ordering::Relaxed);
+                b.touch();
                 b.hot()
             });
             let start = keys.partition_point(|h| h.suffix.as_slice() < suffix);
@@ -1792,6 +1795,31 @@ mod tests {
         assert_eq!(replay(b, &[]), [(4, b.to_vec()), (8, b.to_vec())]);
         assert_eq!(replay(b"other", &[]), [(6, b"other".to_vec())]);
         assert!(s.is_cold("2", &stub));
+    }
+
+    #[test]
+    fn compact_and_export_preserve_idle_buckets() {
+        let mut s = Shard::new(2);
+        s.apply(&put(b"/keyspaces/tidb/1/x", 0), false, &mut vec![])
+            .unwrap();
+        let idle = now() - 60_000;
+        s.buckets["1"].last_access.store(idle, Ordering::Relaxed);
+        let compact = Command {
+            compact: s.rev,
+            ..Default::default()
+        };
+        assert!(s.cold_targets_for_command(&compact).is_empty());
+        s.apply(&compact, false, &mut vec![]).unwrap();
+        assert_eq!(s.buckets["1"].last_access.load(Ordering::Relaxed), idle);
+
+        let export = Command {
+            export: true,
+            ..Default::default()
+        };
+        assert!(s.cold_targets_for_command(&export).is_empty());
+        s.read(&export).unwrap();
+        assert_eq!(s.buckets["1"].last_access.load(Ordering::Relaxed), idle);
+        assert_eq!(s.collect_evictable(60_000, 1, 4096).len(), 1);
     }
 
     #[test]

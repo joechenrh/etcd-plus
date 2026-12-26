@@ -2,13 +2,26 @@ use crate::metrics;
 use crate::{multiraft::*, pb::*, shard::*};
 use bytes::{Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
-use http::{HeaderMap, Response};
+use http::{HeaderMap, HeaderValue, Response};
 use prost::Message;
 use std::{collections::BTreeSet, sync::Arc};
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 use tokio::net::TcpListener;
 fn decode<T: Message + Default>(data: Bytes) -> Result<T, Error> {
     T::decode(data).map_err(|_| invalid("invalid protobuf"))
+}
+
+fn grpc_message(msg: &str) -> HeaderValue {
+    msg.parse()
+        .unwrap_or_else(|_| HeaderValue::from_static("internal error"))
+}
+
+#[test]
+fn multiline_grpc_message_is_safe() {
+    assert_eq!(
+        grpc_message("storage error\r\ninvalid header"),
+        "internal error"
+    );
 }
 
 fn frame_message(msg: &impl Message) -> Bytes {
@@ -349,7 +362,7 @@ pub async fn serve(listener: TcpListener, e: Arc<Engine>) {
                     }
                     trailers.insert("grpc-status", (code as u16).into());
                     if code != 0 {
-                        trailers.insert("grpc-message", msg.parse().unwrap());
+                        trailers.insert("grpc-message", grpc_message(&msg));
                     }
                     let _ = out.send_trailers(trailers);
                 });

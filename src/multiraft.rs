@@ -1418,48 +1418,6 @@ impl Engine {
     }
 
     async fn call(&self, i: usize, c: Command, forwarded: bool) -> Reply {
-        let retry = !forwarded && i > 0 && self.cfg.replication_factor > 0 && c.op.is_some();
-        let deadline = Instant::now() + FORWARD_TIMEOUT;
-        loop {
-            let local = self.is_local_shard(i);
-            let hint = self.leaders[i].load(Ordering::Relaxed);
-            if local && (!retry || hint == self.cfg.id) {
-                break;
-            }
-            if forwarded {
-                return Err(unavailable());
-            }
-            let mut voters = self.shard_voters(i);
-            // Until removal commits, the previous voter may still be leader.
-            if hint != 0 && !voters.contains(&hint) {
-                voters.push(hint)
-            }
-            if c.placement.is_some() {
-                for peer in &self.memberships.read().unwrap()[0].members {
-                    if !voters.contains(&peer.id) {
-                        voters.push(peer.id)
-                    }
-                }
-            }
-            voters.sort_by_key(|&id| id != hint);
-            for target in voters.into_iter().filter(|&id| id != self.cfg.id) {
-                match self.try_remote(target, 1, i, c.encode_to_vec()).await? {
-                    Err((14, _)) => continue,
-                    Ok(data) => {
-                        if !local {
-                            self.leaders[i].store(target, Ordering::Relaxed);
-                        }
-                        return Ok(data);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            if !retry || Instant::now() >= deadline {
-                return Err(unavailable());
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-        self.ensure_hot_for_command(i, &c).await?;
         if c.is_read() && self.is_local_shard(i) {
             let ls = &self.lease_states[i];
             if ls.lease_until_ns.load(Acquire) > self.now_ns() {
@@ -1476,6 +1434,53 @@ impl Engine {
                 }
             }
         }
+        let retry = !forwarded && i > 0 && self.cfg.replication_factor > 0 && c.op.is_some();
+        let deadline = Instant::now() + FORWARD_TIMEOUT;
+        loop {
+            let local = self.is_local_shard(i);
+            let hint = self.leaders[i].load(Ordering::Relaxed);
+            if local && (forwarded || hint == self.cfg.id || (!retry && hint == 0)) {
+                break;
+            }
+            if forwarded {
+                return Err(unavailable());
+            }
+            let voters = if local && !retry {
+                vec![hint]
+            } else {
+                let mut voters = self.shard_voters(i);
+                // Until removal commits, the previous voter may still be leader.
+                if hint != 0 && !voters.contains(&hint) {
+                    voters.push(hint)
+                }
+                if c.placement.is_some() {
+                    for peer in &self.memberships.read().unwrap()[0].members {
+                        if !voters.contains(&peer.id) {
+                            voters.push(peer.id)
+                        }
+                    }
+                }
+                voters.sort_by_key(|&id| id != hint);
+                voters
+            };
+            for target in voters.into_iter().filter(|&id| id != self.cfg.id) {
+                match self.try_remote(target, 1, i, c.encode_to_vec()).await? {
+                    Err((14, _)) if !local || retry => continue,
+                    Ok(data) => {
+                        if !local {
+                            self.leaders[i].store(target, Ordering::Relaxed);
+                        }
+                        return Ok(data);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if !retry || Instant::now() >= deadline {
+                return Err(unavailable());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        self.ensure_hot_for_command(i, &c).await?;
         let mut permits = vec![];
         if self.cfg.quota > 0 {
             if let Some(op) = &c.op {
@@ -1500,11 +1505,6 @@ impl Engine {
                     })?)
                 }
             }
-        }
-        // This hint only routes requests. The destination rechecks leadership and never forwards twice.
-        let leader = self.leaders[i].load(Ordering::Relaxed);
-        if !forwarded && leader != 0 && leader != self.cfg.id {
-            return self.remote(leader, 1, i, c.encode_to_vec()).await;
         }
         let (tx, rx) = oneshot::channel();
         self.send(i, Input::Call(Box::new(c), tx));
@@ -1699,9 +1699,12 @@ impl Engine {
             } else {
                 self.remote(node, 2, i, id.to_be_bytes().to_vec()).await
             };
-            if let Ok(b) = result {
-                c.grants
-                    .push(LeaseGrantRequest::decode(b.as_slice()).unwrap())
+            match result {
+                Ok(b) => c
+                    .grants
+                    .push(LeaseGrantRequest::decode(b.as_slice()).map_err(|_| unavailable())?),
+                Err((5, _)) => continue,
+                Err(err) => return Err(err),
             }
         }
         self.call(i, c, false).await
@@ -2444,8 +2447,13 @@ impl Group {
             let sender = worker.clone();
             let s3 = e.cfg.s3.clone();
             tokio::task::spawn_blocking(move || {
-                let Ok(bytes) = encode(s3.as_ref()) else {
-                    return;
+                let bytes = match encode(s3.as_ref()) {
+                    Ok(bytes) => bytes,
+                    Err((_, err)) => {
+                        eprintln!("encode snapshot for shard {i} -> {to}: {err}");
+                        metrics::SNAPSHOTS[1].fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                 };
                 snap.data = (*bytes).clone();
                 let _ = sender.send((i, Input::Encoded((index, bytes))));
@@ -2925,6 +2933,46 @@ pub(crate) mod tests {
         let mut cfg = node_config(dir, "127.0.0.1:1".into());
         cfg.shards = 2;
         Engine::recover(Arc::new(cfg), 1).await.0
+    }
+
+    #[tokio::test]
+    async fn follower_forwards_before_local_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        let (e, _workers) = Engine::recover(Arc::new(cfg), 1).await;
+        e.leaders[0].store(2, Ordering::Relaxed);
+        e.quotas[0]
+            .lock()
+            .unwrap()
+            .insert("1".into(), Arc::new(Semaphore::new(0)));
+        let op = RequestOp {
+            request_put: Some(PutRequest {
+                key: b"/keyspaces/tidb/1/x".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The disconnected leader's error must win over the follower's quota.
+        assert_eq!(e.execute(op).await, Err(unavailable()));
+    }
+
+    #[tokio::test]
+    async fn unavailable_lease_creator_stops_before_proposal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (_, inputs) = workers.pop().unwrap();
+        let op = RequestOp {
+            request_put: Some(PutRequest {
+                key: b"key".into(),
+                lease: (2 << 48) | 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(e.execute(op).await, Err(unavailable()));
+        assert!(inputs.is_empty());
     }
 
     #[tokio::test]
