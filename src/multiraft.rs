@@ -79,7 +79,15 @@ enum Write {
     Checkpoint(u32, u64),
 }
 
-fn batcher(wal: &mut Wal, mut checkpoints: HashMap<u32, u64>, mut rx: Rx<Write>) {
+fn batcher(
+    wal: &mut Wal,
+    mut checkpoints: HashMap<u32, u64>,
+    mut rx: Rx<Write>,
+    workers: Vec<Tx<(usize, Input)>>,
+) {
+    let mut requested = HashMap::<u32, Instant>::new();
+    let mut next_scan = Instant::now();
+    wal.truncate_before(&checkpoints).unwrap();
     while let Some(first) = rx.blocking_recv() {
         let mut done = vec![];
         let mut gc = false;
@@ -114,6 +122,19 @@ fn batcher(wal: &mut Wal, mut checkpoints: HashMap<u32, u64>, mut rx: Rx<Write>)
         }
         if gc {
             wal.truncate_before(&checkpoints).unwrap()
+        }
+        let now = Instant::now();
+        if !gc && now < next_scan {
+            continue;
+        }
+        for id in wal.pinned_shards(&checkpoints, 4) {
+            if requested.get(&id).is_some_and(|&until| now < until) {
+                continue;
+            }
+            next_scan = now + Duration::from_secs(1);
+            requested.insert(id, next_scan);
+            let i = id as usize;
+            let _ = workers[i % workers.len()].send((i, Input::ForceCheckpoint));
         }
     }
 }
@@ -250,6 +271,7 @@ fn save_snapshot(
 
 type Response = oneshot::Sender<Reply>;
 enum Input {
+    ForceCheckpoint,
     Persisted(u64),
     Raft(Box<Message>),
     Encoded(EncodedSnapshot),
@@ -1188,7 +1210,6 @@ impl Engine {
         })
         .unwrap();
         let (disk, rx) = mpsc::unbounded_channel();
-        std::thread::spawn(move || batcher(&mut wal, checkpoints, rx));
         // WAL replay starts with the original voter list even if --peers changed.
         let original = memberships[0].clone();
         let local: Vec<_> = (0..n).map(|_| AtomicBool::new(false)).collect();
@@ -1240,6 +1261,8 @@ impl Engine {
         }
         let (workers, inputs): (Vec<_>, Vec<_>) =
             (0..count).map(|_| mpsc::unbounded_channel()).unzip();
+        let notify = workers.clone();
+        std::thread::spawn(move || batcher(&mut wal, checkpoints, rx, notify));
         persist(&disk, bootstrap).await;
         let e = Arc::new(Self {
             local,
@@ -2469,6 +2492,15 @@ impl Group {
             }
         }
         if self.applied - self.last_snap >= e.cfg.checkpoint_interval as u64 {
+            self.checkpoint_now(e);
+        }
+    }
+
+    fn checkpoint_now(&mut self, e: &Engine) {
+        if self.applied > self.last_snap
+            && self.snapshotting.is_none()
+            && self.node.snap().is_none()
+        {
             // The checkpoint skips WAL records that may also contain unapplied entries.
             // Keep that suffix so restart can replay it.
             let entries = self
@@ -2747,6 +2779,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             };
             let g = &mut groups[slot];
             match msg {
+                Input::ForceCheckpoint => g.checkpoint_now(&e),
                 Input::Persisted(number) => g.persisted(&e, number).await,
                 Input::Encoded(data) => {
                     if data.0 == g.applied {
@@ -2913,6 +2946,15 @@ mod tests {
 
     #[tokio::test]
     async fn membership_waits_for_commit_hard_state() {
+        check_membership_commit(false).await;
+    }
+
+    #[tokio::test]
+    async fn membership_committed_before_append_ack_waits_for_sync() {
+        check_membership_commit(true).await;
+    }
+
+    async fn check_membership_commit(commit_before_ack: bool) {
         async fn acknowledge(e: &Arc<Engine>, g: &mut Group, rx: &mut Rx<(usize, Input)>) {
             let Some((0, Input::Persisted(number))) =
                 timeout(Duration::from_secs(3), rx.recv()).await.unwrap()
@@ -2949,7 +2991,10 @@ mod tests {
         append.set_msg_type(MessageType::MsgAppend);
         groups[0].step(&e, append);
         flush(&e, &mut groups).await;
-        acknowledge(&e, &mut groups[0], &mut rx).await;
+        let seq = groups[0].seq;
+        if !commit_before_ack {
+            acknowledge(&e, &mut groups[0], &mut rx).await;
+        }
 
         let mut heartbeat = Message {
             from: 2,
@@ -2961,6 +3006,23 @@ mod tests {
         heartbeat.set_msg_type(MessageType::MsgHeartbeat);
         groups[0].step(&e, heartbeat);
         flush(&e, &mut groups).await;
+        assert_eq!(
+            groups[0]
+                .node
+                .store()
+                .initial_state()
+                .unwrap()
+                .hard_state
+                .commit,
+            1
+        );
+        if commit_before_ack {
+            assert_eq!(groups[0].seq, seq + 1);
+            assert_eq!(groups[0].persisting.len(), 2);
+            acknowledge(&e, &mut groups[0], &mut rx).await;
+            flush(&e, &mut groups).await;
+        }
+        assert_eq!(groups[0].seq, seq + 1);
         assert!(groups[0].membership.contains(2));
         assert_eq!(groups[0].applied, 0);
         acknowledge(&e, &mut groups[0], &mut rx).await;
@@ -3053,7 +3115,14 @@ mod tests {
         }
         drop(tx);
         std::thread::scope(|scope| {
-            scope.spawn(|| batcher(&mut wal, HashMap::new(), rx));
+            scope.spawn(|| {
+                batcher(
+                    &mut wal,
+                    HashMap::new(),
+                    rx,
+                    vec![mpsc::unbounded_channel().0],
+                )
+            });
         });
         for waiter in waiters {
             waiter.blocking_recv().unwrap();
