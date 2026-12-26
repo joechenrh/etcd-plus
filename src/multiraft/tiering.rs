@@ -404,6 +404,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_read_rechecks_term_and_commit_after_rehydration() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let _lock = COLD_TEST.lock().await;
+        let (endpoint, _store) = mock_s3::start().await;
+        let s3 = test_s3(endpoint);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = super::super::tests::node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.s3 = Some(s3.clone());
+        let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (_, mut inputs) = workers.pop().unwrap();
+        let put = Command {
+            op: Some(RequestOp {
+                request_put: Some(PutRequest {
+                    key: b"/keyspaces/tidb/1/x".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        e.states[0]
+            .write()
+            .unwrap()
+            .apply(&put, false, &mut vec![])
+            .unwrap();
+        let ls = &e.lease_states[0];
+        ls.term.store(1, Release);
+        ls.lease_until_ns.store(u64::MAX, Release);
+        let mut tracker = ColdPacks::default();
+        for changed in [&ls.term, &ls.lead_commit] {
+            e.evict(&s3, 0, 0, &mut tracker).await.unwrap();
+            let mut read = std::pin::pin!(e.call(
+                0,
+                Command {
+                    export: true,
+                    ..Default::default()
+                },
+                false
+            ));
+            assert!(read
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            assert_eq!(e.rehydrating.lock().unwrap().len(), 1);
+            changed.fetch_add(1, Release);
+            tokio::select! {
+                result = &mut read => panic!("expected ReadIndex fallback, got {result:?}"),
+                msg = inputs.recv() => assert!(matches!(msg, Some((0, Input::Call(_, _))))),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn bounded_cold_rehydration() {
         let _lock = COLD_TEST.lock().await;
         let (endpoint, store) = mock_s3::start().await;

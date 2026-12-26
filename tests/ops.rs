@@ -146,7 +146,7 @@ async fn unary_response<T: Message + Default>(res: h2::client::ResponseFuture) -
         return Err(format!("{trailers:?}").into());
     }
     Ok(T::decode(
-        decode_frame(&mut bytes)?.ok_or("empty response")?,
+        decode_frame(&mut bytes, 8 << 20)?.ok_or("empty response")?,
     )?)
 }
 

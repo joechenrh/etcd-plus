@@ -10,6 +10,7 @@ use std::{
     thread,
 };
 const SIZE: usize = 16 << 20;
+pub const MAX_RECORD_BYTES: usize = SIZE - 13;
 #[derive(Default)]
 struct Segment {
     path: PathBuf,
@@ -149,10 +150,8 @@ impl Wal {
                 } else {
                     13
                 };
-                if n > b.len() || crc32fast::hash(&b[8..n]).to_le_bytes() != b[..4] {
-                    if i + 1 != paths.len()
-                        || b.get(n..).is_some_and(|tail| tail.iter().any(|x| *x != 0))
-                    {
+                if n > SIZE || n > b.len() || crc32fast::hash(&b[8..n]).to_le_bytes() != b[..4] {
+                    if i + 1 != paths.len() {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     file.set_len(p as _)?;
@@ -203,7 +202,7 @@ impl Wal {
     }
 
     pub fn append(&mut self, kind: u8, id: u32, index: u64, data: &[u8]) -> io::Result<()> {
-        if data.len() + 13 > SIZE {
+        if data.len() > MAX_RECORD_BYTES {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         if self.pos + self.buf.len() + 13 + data.len() > SIZE {
@@ -289,14 +288,26 @@ fn torn_tail() -> io::Result<()> {
     let mut w = Wal::open(dir.path(), |_, _, _| unreachable!())?;
     w.append(1, 2, 3, b"abc")?;
     w.file.write_all_at(&[1, 2], 16)?;
+    w.file.write_all_at(&[42], 4096)?;
     w.sync()?;
     drop(w);
-    let w = Wal::open(dir.path(), |_, id, b| {
+    let mut w = Wal::open(dir.path(), |_, id, b| {
         assert_eq!(id, 2);
         assert_eq!(b, b"abc");
         Ok(3)
     })?;
     assert_eq!(w.pos, 16);
+    w.rotate()?;
+    let sealed = w.segments[0].path.clone();
+    drop(w);
+    drop(Wal::open(dir.path(), |_, _, _| Ok(3))?);
+    OpenOptions::new()
+        .write(true)
+        .open(sealed)?
+        .write_all_at(&[1, 2], 16)?;
+    assert!(
+        matches!(Wal::open(dir.path(), |_, _, _| Ok(3)), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+    );
     Ok(())
 }
 

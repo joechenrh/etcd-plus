@@ -214,6 +214,55 @@ impl Engine {
         Ok(!result.is_empty())
     }
 
+    async fn shard_membership(&self, target: &ShardPlacement) -> Option<Vec<u64>> {
+        for &id in &target.voters {
+            if let Ok(bytes) = self
+                .remote(
+                    id,
+                    PacketKind::ShardMembership,
+                    target.shard as usize,
+                    vec![],
+                )
+                .await
+            {
+                let actual = ShardPlacement::decode(bytes.as_slice()).ok()?;
+                if actual.shard == target.shard && actual.voters.contains(&id) {
+                    return Some(actual.voters);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) async fn retire_removed_shards(&self) {
+        let candidates: Vec<_> = {
+            let state = self.states[0].read().unwrap();
+            let Some(topology) = &state.topology else {
+                return;
+            };
+            topology
+                .shards
+                .iter()
+                .skip(1)
+                .filter(|p| {
+                    self.is_local_shard(p.shard as usize) && !p.voters.contains(&self.cfg.id)
+                })
+                .cloned()
+                .collect()
+        };
+        for target in candidates {
+            // Placement changes before RemoveNode commits. Only the current
+            // shard leader can confirm that this replica is no longer a voter.
+            if self
+                .shard_membership(&target)
+                .await
+                .is_some_and(|actual| !actual.contains(&self.cfg.id))
+            {
+                self.send(target.shard as usize, Input::Retire);
+            }
+        }
+    }
+
     pub(super) async fn reconcile(&self) {
         let _guard = self.changes.lock().await;
         let topology = {
@@ -479,6 +528,21 @@ mod tests {
         let mut topology = admin.states[0].read().unwrap().topology.clone().unwrap();
         topology.version += 1;
         topology.shards[1].voters[follower as usize - 1] = 4;
+        let source = &nodes[follower as usize - 1];
+        let target = topology.shards[1].clone();
+        let actual_voters = async || {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(voters) = source.shard_membership(&target).await {
+                        return voters;
+                    }
+                    sleep(TICK).await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        assert!(actual_voters().await.contains(&follower));
         admin
             .call(
                 0,
@@ -490,7 +554,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let source = &nodes[follower as usize - 1];
         timeout(Duration::from_secs(12), async {
             while source.is_local_shard(1) || !nodes[3].memberships.read().unwrap()[1].contains(4) {
                 sleep(TICK).await;
@@ -498,6 +561,7 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(!actual_voters().await.contains(&follower));
         let get = RequestOp {
             request_range: Some(RangeRequest {
                 key: key.clone(),
@@ -524,7 +588,7 @@ mod tests {
         let decode = |delivery: Delivery| {
             let mut buf = bytes::BytesMut::new();
             delivery.encode_into(&mut buf);
-            WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap()
+            WatchResponse::decode(decode_frame(&mut buf, 8 << 20).unwrap().unwrap()).unwrap()
         };
         assert!(decode(rx.try_recv().unwrap()).created);
         admin.rebalance(1, leader, 5).await.unwrap();

@@ -422,12 +422,15 @@ pub fn frame(data: &[u8]) -> Bytes {
     out.freeze()
 }
 
-pub fn decode_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, &'static str> {
+pub fn decode_frame(buf: &mut BytesMut, limit: usize) -> Result<Option<Bytes>, &'static str> {
     if buf.len() < 5 {
         return Ok(None);
     }
     let len = (&buf[1..]).get_u32() as usize;
-    if buf[0] != 0 || len > 8 << 20 {
+    if len > limit {
+        return Err("request exceeds max-request-bytes");
+    }
+    if buf[0] != 0 {
         return Err("invalid grpc frame");
     }
     if buf.len() < 5 + len {
@@ -482,9 +485,9 @@ pub struct PeerInfo {
 #[test]
 fn framing() {
     let mut b = BytesMut::from(&frame(b"abc")[..6]);
-    assert!(decode_frame(&mut b).unwrap().is_none());
+    assert!(decode_frame(&mut b, 8 << 20).unwrap().is_none());
     b.extend_from_slice(b"bc");
-    assert_eq!(decode_frame(&mut b).unwrap().unwrap(), "abc");
+    assert_eq!(decode_frame(&mut b, 8 << 20).unwrap().unwrap(), "abc");
     b.extend_from_slice(&[1, 0, 0, 0, 0]);
-    assert!(decode_frame(&mut b).is_err())
+    assert!(decode_frame(&mut b, 8 << 20).is_err())
 }

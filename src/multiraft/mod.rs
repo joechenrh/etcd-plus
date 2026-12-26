@@ -1,4 +1,12 @@
-use crate::{metrics, pb::*, s3::S3Client, shard::*, tls::Socket, wal::Wal, Config};
+use crate::{
+    metrics,
+    pb::*,
+    s3::S3Client,
+    shard::*,
+    tls::Socket,
+    wal::{Wal, MAX_RECORD_BYTES},
+    Config,
+};
 use prost::Message as Prost;
 use raft::{
     eraftpb::{
@@ -52,6 +60,38 @@ struct Record {
     snap: Option<Snapshot>,
     #[prost(message, optional, tag = "5")]
     bootstrap: Option<Membership>,
+}
+
+impl Record {
+    fn from_ready(seq: &mut u64, entries: Vec<Entry>, hs: Option<HardState>) -> Vec<Self> {
+        let mut record = Self {
+            seq: *seq + 1,
+            hs,
+            ..Default::default()
+        };
+        let mut records = Vec::new();
+        let mut size = record.encoded_len();
+        // Each request fits on its own. Reserve HardState space until we
+        // know which record will contain the last entry.
+        for entry in entries {
+            let len = prost::encoding::message::encoded_len(3, &entry);
+            if size + len > MAX_RECORD_BYTES {
+                let next = Self {
+                    seq: record.seq + 1,
+                    hs: record.hs.take(),
+                    ..Default::default()
+                };
+                records.push(record);
+                record = next;
+                size = record.encoded_len();
+            }
+            size += len;
+            record.entries.push(entry);
+        }
+        *seq = record.seq;
+        records.push(record);
+        records
+    }
 }
 
 struct Disk {
@@ -176,12 +216,35 @@ fn checkpoint_key(shard: usize) -> String {
 }
 
 fn write_snapshot(dir: &std::path::Path, id: usize, bytes: &[u8]) -> io::Result<()> {
-    let path = dir.join(format!("{id}.snap"));
+    write_checkpoint_file(dir, &format!("{id}.snap"), bytes)
+}
+
+fn write_checkpoint_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = dir.join(name);
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes)?;
     fs::File::open(&tmp)?.sync_all()?;
     fs::rename(tmp, path)?;
     fs::File::open(dir)?.sync_all()
+}
+
+fn retired_seq(dir: &std::path::Path, i: usize) -> Option<u64> {
+    match fs::read(dir.join(format!("{i}.retired"))) {
+        Ok(bytes) => Some(u64::from_le_bytes(bytes.try_into().unwrap())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => panic!("reading retirement checkpoint: {err}"),
+    }
+}
+
+fn retire_shard(e: &Engine, i: usize, seq: u64) {
+    // The active WAL may still contain a suffix of the retired log after GC.
+    let dir = e.cfg.dir.join("snap");
+    write_checkpoint_file(&dir, &format!("{i}.retired"), &seq.to_le_bytes()).unwrap();
+    if let Err(err) = fs::remove_file(dir.join(format!("{i}.snap"))) {
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+    }
+    fs::File::open(dir).unwrap().sync_all().unwrap();
+    e.disk.send(Write::Checkpoint(i as u32, seq)).unwrap();
 }
 
 #[derive(Default)]
@@ -261,6 +324,7 @@ fn save_snapshot(
 
 type Response = oneshot::Sender<Reply>;
 enum Input {
+    Retire,
     ForceCheckpoint,
     Persisted(u64),
     Raft(Box<Message>),
@@ -302,6 +366,7 @@ fn unavailable() -> Error {
 }
 
 struct LeaseState {
+    term: AtomicU64,
     lease_until_ns: AtomicU64,
     lead_commit: AtomicU64,
     applied: AtomicU64,
@@ -311,6 +376,7 @@ struct LeaseState {
 impl LeaseState {
     fn new() -> Self {
         Self {
+            term: AtomicU64::new(0),
             lease_until_ns: AtomicU64::new(0),
             lead_commit: AtomicU64::new(0),
             applied: AtomicU64::new(0),
@@ -513,6 +579,7 @@ impl Engine {
         let mut states = vec![];
         let mut stores = vec![];
         let mut seq = vec![0; n];
+        let mut retired = HashSet::new();
         let initial = Membership {
             max_id: *cfg.peers.keys().next_back().unwrap(),
             members: cfg
@@ -548,7 +615,13 @@ impl Engine {
             let mut s = Shard::new(cfg.retain);
             let mut path = dir.join(format!("{i}.snap"));
             if !path.try_exists().unwrap() {
-                path = cfg.dir.join(format!("{i}.snap"))
+                if let Some(last) = retired_seq(&dir, i) {
+                    seq[i] = last;
+                    checkpoints.insert(i as u32, last);
+                    retired.insert(i);
+                } else {
+                    path = cfg.dir.join(format!("{i}.snap"))
+                }
             }
             if path.try_exists().unwrap() {
                 let bytes = fs::read(path).unwrap();
@@ -608,6 +681,9 @@ impl Engine {
         let local: Vec<_> = (0..n).map(|_| AtomicBool::new(false)).collect();
         let mut bootstrap = vec![];
         for (i, store) in stores.into_iter().enumerate() {
+            if retired.contains(&i) {
+                continue;
+            }
             let recovered = seq[i] != 0 || store.first_index().unwrap() != 1;
             if i > 0 && !recovered && !cfg.join && !original.members.is_empty() {
                 let m = &mut memberships[i];
@@ -716,6 +792,9 @@ impl Engine {
         tokio::spawn(async move {
             loop {
                 sleep(Duration::from_millis(250)).await;
+                if coordinator.cfg.replication_factor > 0 {
+                    coordinator.retire_removed_shards().await;
+                }
                 if coordinator.leaders[0].load(Ordering::Relaxed) == coordinator.cfg.id {
                     coordinator.reconcile().await;
                 }
@@ -758,6 +837,10 @@ impl Engine {
             .unwrap()
     }
 
+    pub fn max_request_bytes(&self) -> usize {
+        self.cfg.max_request_bytes
+    }
+
     fn now_ns(&self) -> u64 {
         self.epoch.elapsed().as_nanos() as u64
     }
@@ -765,16 +848,15 @@ impl Engine {
     async fn call(&self, i: usize, c: Command, forwarded: bool) -> Reply {
         if c.is_read() && self.is_local_shard(i) {
             let ls = &self.lease_states[i];
-            if ls.lease_until_ns.load(Acquire) > self.now_ns() {
+            let term = ls.term.load(Acquire);
+            if term != 0 && ls.lease_until_ns.load(Acquire) > self.now_ns() {
                 let target = ls.lead_commit.load(Acquire);
                 if ls.applied.load(Acquire) < target {
                     let mut rx = ls.applied_tx.subscribe();
                     let _ = timeout(Duration::from_millis(50), rx.wait_for(|&a| a >= target)).await;
                 }
                 let state = self.hot_read(i, &c).await?;
-                if ls.lease_until_ns.load(Acquire) > self.now_ns()
-                    && ls.applied.load(Acquire) >= target
-                {
+                if ls.is_ready(self.now_ns()) && ls.term.load(Acquire) == term {
                     return state.read(&c);
                 }
             }
@@ -1106,6 +1188,14 @@ impl Group {
         };
         ls.lead_commit
             .store(self.node.raft.raft_log.committed, Release);
+        ls.term.store(
+            if self.leader() {
+                self.node.raft.term
+            } else {
+                0
+            },
+            Release,
+        );
         ls.lease_until_ns.store(until_ns, Release);
     }
 
@@ -1630,28 +1720,22 @@ impl Group {
         e.lease_states[self.id as usize].set_applied(index);
     }
 
-    async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Option<Record> {
+    async fn advance(&mut self, e: &Arc<Engine>, mut rd: raft::Ready) -> Vec<Record> {
         let number = rd.number();
         let persisted = rd.take_persisted_messages();
         // An empty sparse joiner cannot vote. Its first durable record must
         // be the snapshot that supersedes any retired log on disk.
         let joining =
             self.id != 0 && e.cfg.replication_factor > 0 && self.membership.members.is_empty();
-        let record = if !joining && (!rd.entries().is_empty() || rd.hs().is_some()) {
+        let records = if !joining && (!rd.entries().is_empty() || rd.hs().is_some()) {
             let mut w = self.node.store().wl();
             w.append(rd.entries()).unwrap();
             if let Some(h) = rd.hs() {
                 w.set_hardstate(h.clone())
             }
-            self.seq += 1;
-            Some(Record {
-                seq: self.seq,
-                hs: rd.hs().cloned(),
-                entries: rd.take_entries(),
-                ..Default::default()
-            })
+            Record::from_ready(&mut self.seq, rd.take_entries(), rd.hs().cloned())
         } else {
-            None
+            Vec::new()
         };
         let messages = rd.take_messages();
         let mut committed = rd.take_committed_entries();
@@ -1662,7 +1746,7 @@ impl Group {
         );
         self.node.advance_append_async(rd);
         self.transmit(e, messages);
-        if record.is_some() {
+        if !records.is_empty() {
             self.persisting.push_back(PendingWrite {
                 number,
                 through: number,
@@ -1677,11 +1761,12 @@ impl Group {
             self.node.on_persist_ready(number);
         }
         if let Some(p) = self.persisting.back() {
-            // Recovery replays membership only through the durable HardState commit.
-            if committed
-                .iter()
-                .any(|ent| ent.get_entry_type() == EntryType::EntryConfChange)
-            {
+            // on_persist_ready advances Raft's persisted index after local sync.
+            // Membership also needs the HardState commit for recovery.
+            if committed.iter().any(|ent| {
+                ent.index > self.node.raft.raft_log.persisted
+                    || ent.get_entry_type() == EntryType::EntryConfChange
+            }) {
                 self.deferred.get_or_insert_default().0 = p.number;
             }
             if let Some((_, entries)) = &mut self.deferred {
@@ -1690,7 +1775,7 @@ impl Group {
         }
         self.apply(e, committed).await;
         self.finish_apply(e).await;
-        record
+        records
     }
 
     async fn persisted(&mut self, e: &Arc<Engine>, number: u64) {
@@ -1741,8 +1826,9 @@ async fn flush(e: &Arc<Engine>, groups: &mut [Group]) {
             }
             let rd = g.node.ready();
             let number = rd.number();
-            if let Some(record) = g.advance(e, rd).await {
-                records.push((g.id, record));
+            let batch = g.advance(e, rd).await;
+            if !batch.is_empty() {
+                records.extend(batch.into_iter().map(|r| (g.id, r)));
                 ready.push((g.id as usize, number));
             }
         }
@@ -1769,7 +1855,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
         .enumerate()
         .map(|(slot, g)| (g.id as usize, slot))
         .collect();
-    let mut retired = HashMap::new();
+    let mut retiring = HashSet::new();
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1812,7 +1898,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                     MemStorage::new(),
                     e.states[i].clone(),
                     Membership::default(),
-                    retired.remove(&i).unwrap_or_default(),
+                    retired_seq(&e.cfg.dir.join("snap"), i).unwrap_or_default(),
                     false,
                 ));
                 slots.insert(i, slot);
@@ -1822,6 +1908,9 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
             };
             let g = &mut groups[slot];
             match msg {
+                Input::Retire => {
+                    retiring.insert(i);
+                }
                 Input::ForceCheckpoint => g.checkpoint_now(&e),
                 Input::Persisted(number) => g.persisted(&e, number).await,
                 Input::Encoded(data) => {
@@ -1863,15 +1952,20 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
         if e.cfg.replication_factor > 0 {
             for slot in (0..groups.len()).rev() {
                 let g = &groups[slot];
-                if g.id == 0
-                    || g.membership.members.is_empty()
-                    || g.membership.contains(e.cfg.id)
+                let i = g.id as usize;
+                if retiring.contains(&i) && e.shard_voters(i).contains(&e.cfg.id) {
+                    retiring.remove(&i);
+                }
+                if i == 0
+                    || (!retiring.contains(&i)
+                        && (g.membership.members.is_empty() || g.membership.contains(e.cfg.id)))
                     || !g.persisting.is_empty()
                     || g.snapshotting.is_some()
                 {
                     continue;
                 }
-                let i = g.id as usize;
+                retiring.remove(&i);
+                retire_shard(&e, i, g.seq);
                 e.local[i].store(false, Ordering::Relaxed);
                 e.leaders[i].store(0, Ordering::Relaxed);
                 let mut state = g.state.write().unwrap();
@@ -1883,7 +1977,7 @@ async fn worker(e: Arc<Engine>, mut groups: Vec<Group>, mut rx: Rx<(usize, Input
                 metrics::COLD_KEYSPACES.fetch_sub(dropped_cold, Ordering::Relaxed);
                 e.lease_states[i].set_applied(0);
                 drop(state);
-                retired.insert(i, g.seq);
+                e.lease_states[i].term.store(0, Release);
                 slots.remove(&i);
                 groups.swap_remove(slot);
                 if let Some(moved) = groups.get(slot) {
@@ -1931,6 +2025,140 @@ pub(crate) mod tests {
         assert_eq!(reply.get_msg_type(), MessageType::MsgHeartbeatResponse);
         assert!(reply.reject);
         assert_eq!(reply.commit, 0);
+    }
+
+    #[tokio::test]
+    async fn follower_append_with_commit_waits_for_local_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.peers.insert(2, "127.0.0.1:2".into());
+        let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (mut groups, mut rx) = workers.pop().unwrap();
+        let put = Command {
+            op: Some(RequestOp {
+                request_put: Some(PutRequest {
+                    key: b"k".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut append = Message {
+            from: 2,
+            to: 1,
+            term: 1,
+            commit: 1,
+            entries: vec![Entry {
+                index: 1,
+                term: 1,
+                data: put.encode_to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        append.set_msg_type(MessageType::MsgAppend);
+        let before = lock_shard(&e, 0).rev;
+        groups[0].step(&e, append);
+        flush(&e, &mut groups).await;
+        assert_eq!(groups[0].applied, 0);
+        assert_eq!(lock_shard(&e, 0).rev, before);
+        let Some((0, Input::Persisted(number))) = rx.recv().await else {
+            panic!("missing WAL completion")
+        };
+        groups[0].persisted(&e, number).await;
+        flush(&e, &mut groups).await;
+        assert_eq!(groups[0].applied, 1);
+        assert_eq!(lock_shard(&e, 0).rev, before + 1);
+    }
+
+    #[test]
+    fn large_ready_splits_before_wal_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), |_, _, _| unreachable!()).unwrap();
+        let mut seq = 126;
+        let entries = (1..=3)
+            .map(|index| Entry {
+                index,
+                data: vec![0; 6 << 20],
+                ..Default::default()
+            })
+            .collect();
+        let hs = HardState {
+            commit: 3,
+            ..Default::default()
+        };
+        let records = Record::from_ready(&mut seq, entries, Some(hs.clone()));
+        assert_eq!(records.len(), 2);
+        assert_eq!(seq, 128);
+        assert_eq!(records[0].seq, 127);
+        assert_eq!(records[1].seq, 128);
+        assert!(records[0].hs.is_none());
+        assert_eq!(records[1].hs, Some(hs));
+        assert_eq!(
+            records
+                .iter()
+                .flat_map(|r| &r.entries)
+                .map(|e| e.index)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        for r in records {
+            wal.append(1, 1, r.seq, &r.encode_to_vec()).unwrap();
+        }
+        wal.sync().unwrap();
+    }
+
+    #[tokio::test]
+    async fn retirement_unpins_sealed_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = node_config(dir.path(), "127.0.0.1:1".into());
+        cfg.shards = 2;
+        cfg.replication_factor = 1;
+        let (mut e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
+        let (tx, mut disk) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut e).unwrap().disk = tx;
+        let (groups, rx) = workers.pop().unwrap();
+        let seq = groups[1].seq;
+        let snap = dir.path().join("snap/1.snap");
+        fs::write(&snap, []).unwrap();
+        e.states[0].write().unwrap().topology = Some(Topology {
+            version: 2,
+            shards: vec![
+                ShardPlacement::default(),
+                ShardPlacement {
+                    shard: 1,
+                    voters: vec![2],
+                },
+            ],
+        });
+        e.send(1, Input::Retire);
+        let task = tokio::spawn(worker(e.clone(), groups, rx));
+        let checkpoint = timeout(Duration::from_secs(3), disk.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(checkpoint, Write::Checkpoint(1, n) if n == seq));
+        assert!(!snap.exists());
+        task.abort();
+        let _ = task.await;
+        let (restarted, _) = Engine::recover(e.cfg.clone(), 1).await;
+        assert!(!restarted.is_local_shard(1));
+
+        let path = dir.path().join("wal");
+        let mut wal = Wal::open(&path, |_, _, _| unreachable!()).unwrap();
+        wal.append(1, 1, seq, &vec![0; MAX_RECORD_BYTES]).unwrap();
+        wal.append(1, 0, 1, b"x").unwrap();
+        wal.sync().unwrap();
+        let sealed = path.join("0000000000000000.wal");
+        assert!(sealed.exists());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(checkpoint).unwrap();
+        drop(tx);
+        tokio::task::spawn_blocking(move || batcher(&mut wal, HashMap::new(), rx, vec![]))
+            .await
+            .unwrap();
+        assert!(!sealed.exists());
     }
 
     #[test]
@@ -2018,6 +2246,7 @@ pub(crate) mod tests {
         let (e, mut workers) = Engine::recover(Arc::new(cfg), 1).await;
         let (mut groups, mut inputs) = workers.pop().unwrap();
         let ls = &e.lease_states[0];
+        ls.term.store(1, Release);
         ls.lease_until_ns.store(u64::MAX, Release);
         let mut cx = Context::from_waker(Waker::noop());
         let read = || {
@@ -2078,6 +2307,7 @@ pub(crate) mod tests {
             replication_factor: 0,
             retain: 2,
             quota: 64,
+            max_request_bytes: 1_572_864,
             join: false,
             client_tls: Default::default(),
             peer_tls: Default::default(),
@@ -2320,6 +2550,7 @@ pub(crate) mod tests {
                         replication_factor,
                         retain: 10,
                         quota: 64,
+                        max_request_bytes: 1_572_864,
                         join: false,
                         client_tls: Default::default(),
                         peer_tls: Default::default(),

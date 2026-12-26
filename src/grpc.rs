@@ -163,9 +163,15 @@ fn canceled(s: &str) -> Error {
     (status::CANCELED, s.into())
 }
 
-async fn next(stream: &mut RecvStream, buf: &mut BytesMut) -> Result<Option<Bytes>, Error> {
+async fn next(
+    stream: &mut RecvStream,
+    buf: &mut BytesMut,
+    limit: usize,
+) -> Result<Option<Bytes>, Error> {
     loop {
-        if let Some(b) = decode_frame(buf).map_err(invalid)? {
+        if let Some(b) =
+            decode_frame(buf, limit).map_err(|msg| (status::INVALID_ARGUMENT, msg.into()))?
+        {
             return Ok(Some(b));
         }
         let Some(data) = stream.data().await else {
@@ -262,7 +268,7 @@ async fn run(
         let stream = async {
             loop {
                 tokio::select! {
-                    msg = next(&mut input, &mut buf) => {
+                    msg = next(&mut input, &mut buf, e.max_request_bytes()) => {
                         let Some(b) = msg? else { return Ok(()) };
                         watches.handle(decode(b)?).await?
                     },
@@ -288,7 +294,7 @@ async fn run(
             result = stream => result,
         };
     }
-    while let Some(b) = next(&mut input, &mut buf).await? {
+    while let Some(b) = next(&mut input, &mut buf, e.max_request_bytes()).await? {
         let start = Instant::now();
         let result = rpc(e, path, b).await;
         if path.ends_with("/LeaseKeepAlive") {
@@ -394,4 +400,27 @@ async fn dropping_watch_skips_unrelated_shard() {
         result.unwrap();
     });
     assert!(rx.is_closed());
+}
+
+#[tokio::test]
+async fn oversized_frame_is_rejected_from_header() {
+    let (client, server) = tokio::io::duplex(4096);
+    let task = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server).await.unwrap();
+        let (req, _) = conn.accept().await.unwrap().unwrap();
+        next(&mut req.into_body(), &mut BytesMut::new(), 16).await
+    });
+    let (mut client, conn) = h2::client::handshake(client).await.unwrap();
+    tokio::spawn(conn);
+    let req = http::Request::post("http://localhost/").body(()).unwrap();
+    let (_response, mut body) = client.send_request(req, false).unwrap();
+    body.send_data(Bytes::from_static(&[0, 0, 0, 0, 17]), true)
+        .unwrap();
+    assert_eq!(
+        task.await.unwrap(),
+        Err((
+            status::INVALID_ARGUMENT,
+            "request exceeds max-request-bytes".into()
+        ))
+    );
 }

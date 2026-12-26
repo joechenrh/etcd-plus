@@ -1788,7 +1788,8 @@ mod tests {
                 let mut buf = BytesMut::new();
                 rx.try_recv().unwrap().encode_into(&mut buf);
                 let response =
-                    WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap();
+                    WatchResponse::decode(decode_frame(&mut buf, 8 << 20).unwrap().unwrap())
+                        .unwrap();
                 assert_eq!(response.events, std::slice::from_ref(&expected));
             }
         }
@@ -1820,7 +1821,7 @@ mod tests {
         );
         let mut buf = BytesMut::new();
         rx.try_recv().unwrap().encode_into(&mut buf);
-        let res = WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap();
+        let res = WatchResponse::decode(decode_frame(&mut buf, 8 << 20).unwrap().unwrap()).unwrap();
         assert!(res.canceled);
         assert_eq!(res.compact_revision, floor);
         assert!(res.events.is_empty());
@@ -2103,7 +2104,7 @@ mod tests {
                 expected.prev_kv = None;
             }
             assert_eq!(
-                WatchResponse::decode(decode_frame(&mut buf).unwrap().unwrap()).unwrap(),
+                WatchResponse::decode(decode_frame(&mut buf, 8 << 20).unwrap().unwrap()).unwrap(),
                 WatchResponse {
                     header: header(s.rev),
                     watch_id,

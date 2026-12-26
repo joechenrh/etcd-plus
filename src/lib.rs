@@ -13,6 +13,7 @@ use tokio::{
 };
 #[derive(Clone)]
 struct Config {
+    max_request_bytes: usize,
     checkpoint_interval: usize,
     s3_restore: bool,
     cold_idle_sec: u64,
@@ -118,6 +119,7 @@ pub fn run_server() {
         replication_factor: flag("replication-factor", "0").parse().unwrap(),
         shards: flag("shards", "16").parse().unwrap(),
         retain: flag("retain-revisions", "1000").parse().unwrap(),
+        max_request_bytes: flag("max-request-bytes", "1572864").parse().unwrap(),
         quota: flag("max-inflight-per-ks", "64").parse().unwrap(),
     };
     assert!(
@@ -135,6 +137,10 @@ pub fn run_server() {
     assert!(
         !cfg.s3_restore || cfg.s3.is_some(),
         "--s3-restore requires S3"
+    );
+    assert!(
+        (1..=8 << 20).contains(&cfg.max_request_bytes),
+        "--max-request-bytes must be between 1 and 8388608"
     );
     assert!(args.is_empty(), "unknown flags: {args:?}");
     assert!(
